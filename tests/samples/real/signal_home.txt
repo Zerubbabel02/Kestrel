@@ -1,0 +1,6 @@
+Home/usdt
+Long position
+Tp 0.5000
+Sl 0.004700
+Leverage 7x
+Don’t miss out

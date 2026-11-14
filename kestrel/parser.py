@@ -11,15 +11,23 @@ How a post is read:
 4. Fields       From the pair/direction line downward, read the values that
                 follow the labels entry, tp, sl, leverage and amt.
 
-A post is a signal only when it has both a pair and a direction. Everything
-else is optional and stays None when the post does not state it.
+A post is a signal when it has both a pair and a direction. Everything else
+is optional and stays None when the post does not state it.
+
+Two gaps are filled in from the rest of the post. The signal is then flagged,
+so its card says so and it never auto-executes:
+
+* No direction word, but a pair on its own line with a TP and an SL below it.
+  TP above SL means long, below means short (`direction_inferred`).
+* A direction with no pair near it, in a post that names exactly one pair.
+  That pair is used (`pair_inferred`).
 """
 
 from __future__ import annotations
 
 import re
 import unicodedata
-from collections.abc import Collection, Iterable
+from collections.abc import Collection, Iterable, Iterator
 from dataclasses import dataclass
 from decimal import Decimal
 
@@ -171,22 +179,30 @@ def _to_pair(coin: str) -> str:
     return coin.upper() + "USDT"
 
 
-def _pair_match(line: str) -> tuple[str, re.Match] | None:
-    """A pair written out in full on this line, with the regex match that found it."""
+def _pair_matches(line: str) -> Iterator[tuple[str, re.Match]]:
+    """Every pair written out in full on this line, with the regex match that found it."""
     for pattern in _PAIR_PATTERNS:
         for match in pattern.finditer(line):
-            coin = match.group(1)
+            coin = match.group(1).removesuffix("usdt")   # "$akeusdt" is the coin ake
             if not re.search(r"[a-z]", coin) or _LEVERAGE_SHAPE.fullmatch(coin):
                 continue  # "10 usdt" and "5x usdt" are not pairs
             if pattern is _SPACED_PAIR and coin in _STOPWORDS:
                 continue  # "all usdt", "in usdt"
-            return _to_pair(coin), match
-    return None
+            yield _to_pair(coin), match
+
+
+def _pair_match(line: str) -> tuple[str, re.Match] | None:
+    return next(_pair_matches(line), None)
 
 
 def _pair_in(line: str) -> str | None:
     found = _pair_match(line)
     return found[0] if found else None
+
+
+def _pairs_named(lines: list[str]) -> set[str]:
+    """Every different pair written out in full anywhere in the post."""
+    return {pair for line in lines for pair, _ in _pair_matches(line)}
 
 
 def _is_pair_only(line: str) -> bool:
@@ -262,7 +278,7 @@ def _find_pair(
 # Fields: entry, TP, SL, leverage, amount
 # --------------------------------------------------------------------------
 
-_MARKET_WORD = re.compile(r"(?<![a-z])(?:cmp|market|mkt|now|current)(?![a-z])")
+_MARKET_WORD = re.compile(r"(?<![a-z])(?:cmp|market|mkt|now|current|currently)(?![a-z])")
 # The "1" in "TP1 0.4" or "TP 1: 0.4" is a counter, not a price.
 _TP_INDEX = re.compile(r"\s?([1-9])(?![\d,]|\.\d)\s*[:.)=-]?")
 _LIST_BULLET = re.compile(r"^\W*\d{1,2}\s?[):]\s*|^\W*\d{1,2}\.\s+")   # "1) 0.4"  "2. 0.5"
@@ -275,7 +291,7 @@ _AT_PRICE = re.compile(r"\s*(?:at|@)\s*\$?(\S+)")   # "long at 0.0026"
 # Words that may sit between a label and its value, or between two values.
 _VALUE_WORDS = frozenset(
     "at is price zone area around near level below above and to or "
-    "cmp market mkt now current cross isolated usdt usd x".split()
+    "cmp market mkt now current currently cross isolated usdt usd x".split()
 )
 
 _Entry = tuple[EntryKind, Decimal | None, Decimal | None, Decimal | None]
@@ -394,6 +410,66 @@ def _read_fields(lines: list[str], blocks: list[int], start: int) -> dict:
 
 
 # --------------------------------------------------------------------------
+# Building the signal
+# --------------------------------------------------------------------------
+
+def _signal_at(
+    lines: list[str],
+    blocks: list[int],
+    at: int,
+    direction: re.Match,
+    pair: str,
+    start: int,
+    pair_inferred: bool = False,
+) -> Signal:
+    """The signal for the direction word on line `at`, with values read from line `start` down."""
+    fields = _read_fields(lines, blocks, start)
+
+    if fields["entry_kind"] is None:   # "long at 0.0026", with no entry label
+        at_price = _AT_PRICE.match(lines[at][direction.end():])
+        prices = _prices(at_price.group(1)) if at_price else []
+        if prices:
+            fields["entry_kind"], fields["entry_price"] = EntryKind.PRICE, prices[0]
+
+    return Signal(
+        pair=pair,
+        direction=_DIRECTION_WORDS[direction.group(1)],
+        pair_inferred=pair_inferred,
+        **fields,
+    )
+
+
+def _signal_from_levels(lines: list[str], blocks: list[int]) -> Signal | None:
+    """For a post with no direction word: work the direction out from TP and SL.
+
+    Needs a pair on a line of its own with a TP and an SL below it. A take
+    profit above the stop loss can only be a long, and one below it a short.
+    """
+    pair_lines = [i for i, line in enumerate(lines) if line and _is_pair_only(line)]
+    for i in reversed(pair_lines):   # try the pair line closest above the values first
+        fields = _read_fields(lines, blocks, start=i)
+        take_profits, stop_loss = fields["take_profits"], fields["stop_loss"]
+        if not take_profits or stop_loss is None:
+            continue
+
+        if all(tp > stop_loss for tp in take_profits):
+            direction = Direction.LONG
+        elif all(tp < stop_loss for tp in take_profits):
+            direction = Direction.SHORT
+        else:
+            continue   # TPs on both sides of the SL: no way to tell
+
+        # A stated entry price must sit between the SL and the TPs.
+        entry = fields["entry_price"]
+        low, high = sorted((stop_loss, take_profits[0]))
+        if entry is not None and not low < entry < high:
+            continue
+
+        return Signal(pair=_pair_in(lines[i]), direction=direction, direction_inferred=True, **fields)
+    return None
+
+
+# --------------------------------------------------------------------------
 # Public functions
 # --------------------------------------------------------------------------
 
@@ -409,28 +485,31 @@ def parse_post(text: str | None, known_symbols: Collection[str] | None = None) -
     if not any(lines):
         return ParseResult(None, "empty post")
 
-    directions = _find_directions(lines)
-    if not directions:
-        return ParseResult(None, "no direction (long/short/buy/sell)")
-
     blocks = _block_ids(lines)
+    directions = _find_directions(lines)
+
+    # 1. The normal case: a direction word with a pair close to it.
     for at, match in directions:
-        found = _find_pair(lines, blocks, at, match, known_symbols)
-        if not found:
-            continue
-        pair, pair_line = found
-        fields = _read_fields(lines, blocks, start=min(at, pair_line))
+        if found := _find_pair(lines, blocks, at, match, known_symbols):
+            pair, pair_line = found
+            return ParseResult(_signal_at(lines, blocks, at, match, pair, start=min(at, pair_line)))
 
-        if fields["entry_kind"] is None:   # "long at 0.0026", with no entry label
-            at_price = _AT_PRICE.match(lines[at][match.end():])
-            prices = _prices(at_price.group(1)) if at_price else []
-            if prices:
-                fields["entry_kind"], fields["entry_price"] = EntryKind.PRICE, prices[0]
+    # 2. A direction word, but the pair is somewhere else in the post, as in
+    #    "Eth/usdt previous hit Sl ..." followed later by "Long position".
+    #    Accepted only when the post names exactly one pair. Values are read
+    #    from the direction line down, not from the sentence around the pair.
+    if directions:
+        named = _pairs_named(lines)
+        if len(named) == 1:
+            at, match = directions[0]
+            signal = _signal_at(lines, blocks, at, match, named.pop(), start=at, pair_inferred=True)
+            return ParseResult(signal)
+        return ParseResult(None, "direction found, but no trading pair near it")
 
-        signal = Signal(pair=pair, direction=_DIRECTION_WORDS[match.group(1)], **fields)
+    # 3. No direction word: a pair with a TP and an SL still gives the direction.
+    if signal := _signal_from_levels(lines, blocks):
         return ParseResult(signal)
-
-    return ParseResult(None, "direction found, but no trading pair near it")
+    return ParseResult(None, "no direction (long/short/buy/sell)")
 
 
 def normalize_pair(text: str) -> str | None:

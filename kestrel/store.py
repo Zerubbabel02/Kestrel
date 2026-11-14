@@ -7,6 +7,10 @@ Times are stored as UTC text (ISO 8601). Prices are stored as text too, so a
 
 The `plans` and `trades` tables arrive with Milestone 2, together with the
 risk engine and the paper broker that fill them.
+
+The two `..._inferred` columns of `signals` come back as `Signal.is_inferred`.
+A signal with that flag must wait for Approve and never auto-execute
+(BUILD_BRIEF.md, sections 3 and 7).
 """
 
 from __future__ import annotations
@@ -76,6 +80,12 @@ MIGRATIONS = [
         data      TEXT
     );
     """,
+    # Version 2: remember when the parser worked out the pair or the direction
+    # itself. Such signals are flagged on the card and never auto-execute.
+    """
+    ALTER TABLE signals ADD COLUMN direction_inferred INTEGER NOT NULL DEFAULT 0;
+    ALTER TABLE signals ADD COLUMN pair_inferred INTEGER NOT NULL DEFAULT 0;
+    """,
 ]
 
 
@@ -109,6 +119,8 @@ def _signal_columns(signal: Signal) -> dict[str, Any]:
         "stop_loss": _price_text(signal.stop_loss),
         "leverage": signal.leverage,
         "amount": _price_text(signal.amount),
+        "direction_inferred": int(signal.direction_inferred),
+        "pair_inferred": int(signal.pair_inferred),
     }
 
 
@@ -124,6 +136,8 @@ def _signal_record(row: aiosqlite.Row) -> SignalRecord:
         stop_loss=_price(row["stop_loss"]),
         leverage=row["leverage"],
         amount=_price(row["amount"]),
+        direction_inferred=bool(row["direction_inferred"]),
+        pair_inferred=bool(row["pair_inferred"]),
     )
     return SignalRecord(
         id=row["id"],

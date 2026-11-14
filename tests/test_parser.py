@@ -399,6 +399,117 @@ def test_link_text_is_ignored():
 
 
 # --------------------------------------------------------------------------
+# Inferred direction: no long/short word, read from TP and SL
+# --------------------------------------------------------------------------
+
+def test_direction_is_inferred_long_when_tp_is_above_sl():
+    signal = signal_from("Ain/usdt\nMorning food\nEntry Cmp\nTp 0.5\nSl 0.083\nLeverage 7")
+    assert signal.pair == "AINUSDT"
+    assert signal.direction is Direction.LONG
+    assert signal.direction_inferred and not signal.pair_inferred
+    assert signal.is_inferred
+    assert signal.entry_kind is EntryKind.MARKET
+    assert signal.leverage == 7
+
+
+def test_direction_is_inferred_short_when_tp_is_below_sl():
+    signal = signal_from("Btc/usdt\nEntry 65000\nTp 62000\nSl 66500")
+    assert signal.direction is Direction.SHORT
+    assert signal.direction_inferred
+
+
+def test_a_stated_direction_is_never_marked_inferred():
+    signal = signal_from("Ain/usdt\nLong position\nEntry Cmp\nTp 0.5\nSl 0.083")
+    assert not signal.direction_inferred
+    assert not signal.pair_inferred
+    assert not signal.is_inferred
+
+
+def test_blank_line_between_the_pair_and_its_values():
+    signal = signal_from("Ain/usdt\n\nMorning food\nEntry Cmp\nTp 0.5\nSl 0.083")
+    assert (signal.pair, signal.direction, signal.direction_inferred) == ("AINUSDT", Direction.LONG, True)
+
+
+def test_inferred_direction_uses_the_pair_line_nearest_the_values():
+    text = "Home/usdt\nTp hit 🔥\n\nAin/usdt\nEntry Cmp\nTp 0.5\nSl 0.083"
+    assert signal_from(text).pair == "AINUSDT"
+
+
+@pytest.mark.parametrize("text", [
+    "Ain/usdt\nEntry Cmp\nTp 0.5",                          # no SL
+    "Ain/usdt\nEntry Cmp\nSl 0.083",                        # no TP
+    "Ain/usdt\nEntry Cmp\nTp 0.5\nSl 0.5",                  # TP equal to SL
+    "Ain/usdt\nEntry Cmp\nTp 0.5, 0.05\nSl 0.083",          # TPs on both sides of the SL
+    "Ain/usdt\nEntry 0.9\nTp 0.5\nSl 0.083",                # entry is not between SL and TP
+    "Ain/usdt tp 0.5 hit 🔥 sl 0.083 was close",            # pair is not on a line of its own
+    "Ain\nEntry Cmp\nTp 0.5\nSl 0.083",                     # bare coin name is too weak
+    "Omo🔥🔥\nCheck out your profit\nTp 0.5\nSl 0.092",     # no pair at all
+])
+def test_direction_is_not_inferred_without_solid_evidence(text):
+    result = parse_post(text)
+    assert result.signal is None
+    assert result.reason.startswith("no direction")
+
+
+# --------------------------------------------------------------------------
+# Inferred pair: a direction, and one pair somewhere else in the post
+# --------------------------------------------------------------------------
+
+def test_pair_is_inferred_when_it_is_the_only_one_in_the_post():
+    text = (
+        "Eth/usdt previous hit Sl after little movement\n\n"
+        "👉👉Long position\n\n"
+        "Good entry currently\nTp 2300\nSl 1930\nLeverage 30x"
+    )
+    signal = signal_from(text)
+    assert signal.pair == "ETHUSDT"
+    assert signal.direction is Direction.LONG
+    assert signal.pair_inferred and not signal.direction_inferred
+    assert signal.is_inferred
+    assert signal.entry_kind is EntryKind.MARKET   # "currently" means now
+    assert signal.take_profits == (D("2300"),)
+    assert signal.stop_loss == D("1930")
+    assert signal.leverage == 30
+
+
+def test_inferred_pair_reads_values_from_the_direction_line_down():
+    # The old SL in the sentence about the pair must not become this signal's SL.
+    text = "Eth/usdt previous hit Sl 2070 after little movement\n\nLong position\n\nTp 2300\nSl 1930"
+    assert signal_from(text).stop_loss == D("1930")
+
+
+def test_a_pair_beside_the_direction_is_never_marked_inferred():
+    assert not signal_from("Long position\nEth/usdt\nTp 2300\nSl 2070").pair_inferred
+    assert not signal_from("Eth/usdt\n\nLong position\n\nTp 2300").pair_inferred
+
+
+def test_a_holding_note_becomes_an_inferred_pair_that_waits_for_approval():
+    signal = signal_from("👉 still holding home/usdt\n\nNew singal\n\nLong position\nEntry cmp")
+    assert signal.pair == "HOMEUSDT"
+    assert signal.is_inferred
+
+
+@pytest.mark.parametrize("text", [
+    "Eth/usdt and btc/usdt both moving\n\nLong position\n\nTp 2300",   # two pairs: which one?
+    "The market is moving\n\nLong position\n\nTp 2300",                # no pair
+])
+def test_pair_is_not_inferred_when_the_post_names_none_or_several(text):
+    result = parse_post(text)
+    assert result.signal is None
+    assert result.reason.startswith("direction found")
+
+
+def test_the_same_pair_written_twice_counts_as_one():
+    text = "Eth/usdt previous hit sl, $ETH is still strong\n\nLong position\n\nTp 2300\nSl 1930"
+    assert signal_from(text).pair == "ETHUSDT"
+
+
+def test_currently_means_a_market_entry():
+    assert signal_from("Ake/usdt\nLong\nGood entry currently").entry_kind is EntryKind.MARKET
+    assert normalize_pair("$AKEUSDT") == "AKEUSDT"
+
+
+# --------------------------------------------------------------------------
 # mentioned_pairs
 # --------------------------------------------------------------------------
 

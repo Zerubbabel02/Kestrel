@@ -123,6 +123,42 @@ async def test_minimal_signal_round_trip(tmp_path):
         assert record.is_late is True
 
 
+async def test_inferred_flags_are_saved(tmp_path):
+    async with await Store.open(tmp_path / "t.db") as store:
+        details = dict(source="channel", raw_text="x", posted_at=POSTED, channel_id=1)
+        plain_id = await store.add_signal(FULL_SIGNAL, message_id=1, **details)
+        guessed_direction = Signal("AINUSDT", Direction.LONG, direction_inferred=True)
+        guessed_pair = Signal("ETHUSDT", Direction.LONG, pair_inferred=True)
+        direction_id = await store.add_signal(guessed_direction, message_id=2, **details)
+        pair_id = await store.add_signal(guessed_pair, message_id=3, **details)
+
+        assert (await store.get_signal(plain_id)).signal.is_inferred is False
+        assert (await store.get_signal(direction_id)).signal == guessed_direction
+        assert (await store.get_signal(pair_id)).signal == guessed_pair
+
+        # An edit that adds the missing word clears the flag.
+        await store.update_signal(direction_id, Signal("AINUSDT", Direction.LONG), "Ain/usdt\nLong")
+        assert (await store.get_signal(direction_id)).signal.is_inferred is False
+
+
+async def test_a_version_1_database_is_upgraded_in_place(tmp_path):
+    path = tmp_path / "old.db"
+    old = sqlite3.connect(path)   # build the database the way Milestone 1 first shipped it
+    old.executescript(MIGRATIONS[0] + "PRAGMA user_version = 1;")
+    old.execute(
+        "INSERT INTO signals (source, posted_at, detected_at, raw_text, pair, direction) "
+        "VALUES ('manual', '2026-11-14T09:30:00+00:00', '2026-11-14T09:30:01+00:00', 'x', 'AKEUSDT', 'LONG')"
+    )
+    old.commit()
+    old.close()
+
+    async with await Store.open(path) as store:
+        assert await store.schema_version() == len(MIGRATIONS)
+        record = await store.get_signal(1)   # the old row is still there, with the new flags off
+        assert record.signal == Signal("AKEUSDT", Direction.LONG)
+        assert record.signal.is_inferred is False
+
+
 async def test_the_same_channel_post_is_never_saved_twice(tmp_path):
     async with await Store.open(tmp_path / "t.db") as store:
         details = dict(source="channel", raw_text="x", posted_at=POSTED, channel_id=-100123)

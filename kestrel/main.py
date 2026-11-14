@@ -50,9 +50,11 @@ def describe(signal: Signal) -> str:
     else:
         entry = "not stated"
 
+    pair_note = "  (inferred: the only pair the post names)" if signal.pair_inferred else ""
+    direction_note = "  (inferred: from TP and SL)" if signal.direction_inferred else ""
     rows = {
-        "Pair": signal.pair,
-        "Direction": signal.direction.value,
+        "Pair": signal.pair + pair_note,
+        "Direction": signal.direction.value + direction_note,
         "Entry": entry,
         "TP": ", ".join(plain(tp) for tp in signal.take_profits) or "not stated",
         "SL": plain(signal.stop_loss) if signal.stop_loss else "not stated",
@@ -60,7 +62,10 @@ def describe(signal: Signal) -> str:
     }
     if signal.amount:
         rows["Amount"] = plain(signal.amount) + " USDT"
-    return "\n".join(f"  {name:<10} {value}" for name, value in rows.items())
+    text = "\n".join(f"  {name:<10} {value}" for name, value in rows.items())
+    if signal.is_inferred:
+        text += "\n  Inferred signals never auto-execute. They always wait for Approve."
+    return text
 
 
 def run_parse(file: str | None) -> int:

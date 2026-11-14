@@ -1,0 +1,8 @@
+Morning food
+TA/Usdt
+Long position
+Entry Cmp
+Tp 0.5
+Sl 0.09200
+Leverage 6x
+Becareful of volatility

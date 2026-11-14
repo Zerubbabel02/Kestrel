@@ -72,7 +72,7 @@ Signal found
 
 Leave out the file name to paste a post instead. A post that is not a signal prints the reason, for example `Not a signal: no direction (long/short/buy/sell)`.
 
-To check the parser against the real channel, save a few real posts as `.txt` files in [tests/samples/](tests/samples/) and run the command on each.
+Real posts from the channel are kept in [tests/samples/real/](tests/samples/real/), one post per file. Each has its expected result in [tests/test_real_posts.py](tests/test_real_posts.py), so the tests fail if a change breaks the reading of a real post. When the parser misreads a new post, save the post there, add its expected result, then fix the parser.
 
 **Check the setup.** Shows which `.env` values are filled in (names only, never the values), creates the database, and lists every setting:
 
@@ -99,6 +99,13 @@ Still to come, each in its milestone: `market.py`, `risk.py`, `brokers/`, `bot.p
 1. It looks for a line that says long, short, buy or sell. The line must be short (`Long position`) or carry a label (`AKE long entry cmp tp 0.4`), so ordinary sentences are not mistaken for calls.
 2. It takes the trading pair closest to that line. This is why `still holding home/usdt` at the top of a post does not become the pair.
 3. From there down, it reads the values after the labels entry, tp, sl, leverage and amt.
+
+Two gaps are filled in from the rest of the post. The signal is then marked **inferred**:
+
+- **Direction inferred.** No long/short word, but a pair on a line of its own with a TP and an SL below it. TP above SL means long; below means short.
+- **Pair inferred.** A direction with no pair near it, in a post that names exactly one pair. That pair is used.
+
+An inferred signal never auto-executes at night. Its card always waits for Approve.
 
 Known limits:
 

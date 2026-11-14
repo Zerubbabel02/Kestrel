@@ -22,7 +22,7 @@ The owner is a computer science student and will run and maintain this himself. 
 
 - **Free end to end.** No paid APIs, no paid libraries, no LLM calls. Parsing is rule-based.
 - **Fast.** Event-driven listener (no polling for new posts), one warm HTTP client, trading-pair data cached at startup.
-- **Nothing executes without approval**, except inside the night auto window described in section 7.
+- **Nothing executes without approval**, except inside the night auto window described in section 7. Signals whose pair or direction was inferred (section 3) are never an exception: they always need Approve.
 - **Paper mode is the default.** Live trading needs two deliberate switches (section 9).
 
 ---
@@ -79,6 +79,10 @@ Expected result: `AKEUSDT`, LONG, entry = market ("CMP" means current market pri
 Rules:
 
 - A post is a signal only if it has a **pair** and a **direction** (long/short/buy/sell). Entry, TP, SL and leverage are optional and get fallbacks.
+- Two gaps are **inferred** from the rest of the post. Both come from real posts on the channel. An inferred signal is marked on its card (section 4) and **never auto-executes** (section 7).
+  - **Direction inferred:** the post has no direction word, but has a pair on a line of its own with a TP and an SL below it. TP above SL means long; TP below SL means short. Real example: `Ain/usdt`, `Morning food`, `Entry Cmp`, `Tp 0.5`, `Sl 0.08300`, `Leverage 7`.
+  - **Pair inferred:** the post has a direction but no pair near it, and the whole post names exactly one pair. That pair is used. Real example: `Eth/usdt previous hit Sl after little movement`, then `Long position` in a later paragraph.
+  - Nothing else is inferred. A post that needs both a pair and a direction worked out is not a signal.
 - In the sample above, "still holding home/usdt" must **not** become a signal for HOMEUSDT. Anchor the pair to the block that contains the direction line.
 - Normalise pairs: `Ake/usdt`, `AKE-USDT`, `ake usdt`, `$AKE` all become `AKEUSDT`. Validate against Bitunix's trading-pairs list. If the pair is not listed, still send a card, marked "not tradable on Bitunix", with Approve disabled.
 - Entry: `cmp`, `market`, `now` mean market. A number means a price. A range (`0.0026-0.0027`) is stored as a range; use the midpoint as the reference price.
@@ -104,6 +108,8 @@ Promotion. Ignore. Image-only posts (profit cards) are also ignored.
 
 Write unit tests for all of the samples above plus at least ten variations (short, missing SL, missing TP, missing leverage, price entry, multiple TPs, typos).
 
+Real posts from the channel are kept in `tests/samples/real/`, one post per file, each with its expected result in `tests/test_real_posts.py`. When the parser misreads a new post, add the post there first, then fix the parser.
+
 ---
 
 ## 4. The signal card
@@ -113,6 +119,7 @@ Sent by the control bot to the owner for every detected signal.
 Contents:
 
 - Mode badge: `PAPER` or `LIVE`. Extra badge `LATE` if the post is older than 60 seconds when detected.
+- Extra badge `DIRECTION INFERRED` or `PAIR INFERRED` when the parser worked that value out itself (section 3). The pair or direction line on the card shows `inferred` as its source, with the reason. These cards always wait for Approve.
 - Channel name and post time (owner's timezone).
 - The original post text (truncate long posts).
 - Pair and direction.
@@ -202,6 +209,7 @@ Applied when the plan is built and again at execution time.
 - Any interaction (edit, Approve, Reject) cancels the timer. The card then behaves like a daytime card.
 - If a guard fails, no trade is placed and the card shows the reason.
 - `LATE` cards and manual cards never auto-execute.
+- **Inferred cards never auto-execute** (`DIRECTION INFERRED` or `PAIR INFERRED`, section 3). Inside the night window they are sent without the auto-execute note and no timer is started. They wait for Approve like a daytime card. In code, check `Signal.is_inferred`.
 - Auto mode is **off by default**. Commands: `/auto on`, `/auto off`.
 - The server clock will be UTC. Always evaluate the window in `TIMEZONE`.
 

@@ -31,6 +31,10 @@ class Signal:
     Only `pair` and `direction` are always present. Every other field is None
     (or empty) when the post did not state it, so later stages can tell
     "the signal said so" apart from "we filled in a default".
+
+    The two `..._inferred` flags mark a pair or direction that the post did
+    not state plainly and the parser worked out. Such a signal is flagged on
+    its card and must never auto-execute; it always waits for Approve.
     """
 
     pair: str                                # normalised, e.g. "AKEUSDT"
@@ -43,6 +47,13 @@ class Signal:
     stop_loss: Decimal | None = None
     leverage: int | None = None
     amount: Decimal | None = None            # "amt 10" in a manual trade caption
+    direction_inferred: bool = False         # no long/short word; read from TP being above or below SL
+    pair_inferred: bool = False              # no pair beside the direction; the only pair the post names
+
+    @property
+    def is_inferred(self) -> bool:
+        """True when the pair or the direction was worked out, not stated. Never auto-execute these."""
+        return self.direction_inferred or self.pair_inferred
 
 
 @dataclass(frozen=True)

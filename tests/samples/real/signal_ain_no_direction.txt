@@ -1,0 +1,8 @@
+Ain/usdt
+Morning food
+Entry Cmp
+Tp 0.5
+Sl 0.08300
+Leverage 7
+
+👉morning food

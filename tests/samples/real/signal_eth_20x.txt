@@ -1,0 +1,6 @@
+Long position
+Eth/usdt
+Tp 2300
+Sl 2070
+Leverage 20x
+Strike it up
