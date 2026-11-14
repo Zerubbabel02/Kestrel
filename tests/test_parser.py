@@ -1,0 +1,410 @@
+"""Parser tests: the brief's sample posts, then variations on them."""
+
+from decimal import Decimal as D
+
+import pytest
+
+from kestrel.models import Direction, EntryKind
+from kestrel.parser import mentioned_pairs, normalize_pair, parse_post
+
+
+def signal_from(text, known_symbols=None):
+    """Parse a post that must be a signal and return the signal."""
+    result = parse_post(text, known_symbols)
+    assert result.signal is not None, f"not a signal: {result.reason}"
+    return result.signal
+
+
+# --------------------------------------------------------------------------
+# The brief's samples
+# --------------------------------------------------------------------------
+
+def test_sample_signal(sample):
+    signal = signal_from(sample("signal_ake_long.txt"))
+    assert signal.pair == "AKEUSDT"   # not HOMEUSDT from "still holding home/usdt"
+    assert signal.direction is Direction.LONG
+    assert signal.entry_kind is EntryKind.MARKET
+    assert signal.entry_price is None
+    assert signal.take_profits == (D("0.4"),)
+    assert signal.stop_loss == D("0.002")
+    assert signal.leverage == 5
+    assert signal.amount is None
+
+
+def test_sample_update_is_not_a_signal(sample):
+    text = sample("update_ake.txt")
+    assert parse_post(text).signal is None
+    # ...but it can be matched to an open position and forwarded as information.
+    assert mentioned_pairs(text, ["BTCUSDT", "AKEUSDT"]) == ["AKEUSDT"]
+
+
+def test_sample_promo_is_not_a_signal(sample):
+    text = sample("promo.txt")
+    assert parse_post(text).signal is None
+    assert mentioned_pairs(text, ["AKEUSDT"]) == []
+
+
+@pytest.mark.parametrize("text", ["", "   \n\n ", "🔥🔥🔥", None])
+def test_image_only_or_empty_post_is_not_a_signal(text):
+    result = parse_post(text)
+    assert result.signal is None
+    assert result.reason == "empty post"
+
+
+def test_manual_caption_from_the_brief():
+    signal = signal_from("AKE long entry cmp tp 0.4 sl 0.002 lev 5 amt 10")
+    assert signal.pair == "AKEUSDT"
+    assert signal.direction is Direction.LONG
+    assert signal.entry_kind is EntryKind.MARKET
+    assert signal.take_profits == (D("0.4"),)
+    assert signal.stop_loss == D("0.002")
+    assert signal.leverage == 5
+    assert signal.amount == D("10")
+
+
+# --------------------------------------------------------------------------
+# Variations: direction and missing fields
+# --------------------------------------------------------------------------
+
+def test_short_signal():
+    signal = signal_from("Btc/usdt\nShort position\nEntry 65000\nTp 62000\nSl 66500\nLeverage 10x")
+    assert signal.pair == "BTCUSDT"
+    assert signal.direction is Direction.SHORT
+    assert signal.entry_kind is EntryKind.PRICE
+    assert signal.entry_price == D("65000")
+    assert signal.take_profits == (D("62000"),)
+    assert signal.stop_loss == D("66500")
+    assert signal.leverage == 10
+
+
+@pytest.mark.parametrize("word, direction", [
+    ("Long", Direction.LONG), ("LONG", Direction.LONG), ("buy", Direction.LONG),
+    ("Short", Direction.SHORT), ("SELL", Direction.SHORT), ("Buy/Long", Direction.LONG),
+])
+def test_direction_words(word, direction):
+    assert signal_from(f"Ake/usdt\n{word}\nEntry cmp").direction is direction
+
+
+def test_only_pair_and_direction_are_required():
+    signal = signal_from("Ake/usdt\nLong position")
+    assert signal.entry_kind is None
+    assert signal.take_profits == ()
+    assert signal.stop_loss is None
+    assert signal.leverage is None
+
+
+def test_missing_sl():
+    signal = signal_from("Ake/usdt\nLong position\nEntry Cmp\nTp 0.4\nLeverage 5x")
+    assert signal.stop_loss is None
+    assert signal.take_profits == (D("0.4"),)
+    assert signal.leverage == 5
+
+
+def test_missing_tp():
+    signal = signal_from("Ake/usdt\nLong position\nEntry Cmp\nSl 0.002\nLeverage 5x")
+    assert signal.take_profits == ()
+    assert signal.stop_loss == D("0.002")
+
+
+def test_missing_leverage():
+    signal = signal_from("Ake/usdt\nLong position\nEntry Cmp\nTp 0.4\nSl 0.002")
+    assert signal.leverage is None
+
+
+def test_missing_entry_is_left_unstated():
+    signal = signal_from("Ake/usdt\nLong position\nTp 0.4\nSl 0.002")
+    assert signal.entry_kind is None
+
+
+# --------------------------------------------------------------------------
+# Variations: entry
+# --------------------------------------------------------------------------
+
+@pytest.mark.parametrize("line", ["Entry Cmp", "entry: MARKET", "Entry now", "Entry - cmp"])
+def test_market_entry_words(line):
+    assert signal_from(f"Ake/usdt\nLong\n{line}").entry_kind is EntryKind.MARKET
+
+
+def test_price_entry():
+    signal = signal_from("Ake/usdt\nLong position\nEntry 0.0026\nTp 0.004\nSl 0.002")
+    assert signal.entry_kind is EntryKind.PRICE
+    assert signal.entry_price == D("0.0026")
+    assert signal.entry_low is None and signal.entry_high is None
+
+
+@pytest.mark.parametrize("line", [
+    "Entry 0.0026-0.0027", "Entry: 0.0026 - 0.0027", "Entry 0.0027 – 0.0026", "entry 0.0026 to 0.0027",
+])
+def test_range_entry_uses_the_midpoint(line):
+    signal = signal_from(f"Ake/usdt\nLong position\n{line}\nSl 0.002")
+    assert signal.entry_kind is EntryKind.RANGE
+    assert signal.entry_low == D("0.0026")
+    assert signal.entry_high == D("0.0027")
+    assert signal.entry_price == D("0.00265")
+
+
+def test_entry_after_at():
+    signal = signal_from("AKE long at 0.0026 tp 0.004 sl 0.002")
+    assert signal.entry_kind is EntryKind.PRICE
+    assert signal.entry_price == D("0.0026")
+
+
+# --------------------------------------------------------------------------
+# Variations: take profits
+# --------------------------------------------------------------------------
+
+@pytest.mark.parametrize("tp_lines", [
+    "TP1 0.4\nTP2 0.5\nTP3 0.6",
+    "Tp 1: 0.4\nTp 2: 0.5\nTp 3: 0.6",
+    "TP: 0.4, 0.5, 0.6",
+    "Tp 0.4 - 0.5 - 0.6",
+    "tp1 0.4 tp2 0.5 tp3 0.6",
+    "Targets:\n0.4\n0.5\n0.6",
+    "Take profit\n1) 0.4\n2) 0.5\n3) 0.6",
+    "Targets\n🎯 0.4\n🎯 0.5\n🎯 0.6",
+    "Target 1️⃣ 0.4\nTarget 2️⃣ 0.5\nTarget 3️⃣ 0.6",
+])
+def test_multiple_take_profits_are_all_kept_in_order(tp_lines):
+    signal = signal_from(f"Ake/usdt\nLong position\nEntry cmp\n{tp_lines}\nSl 0.002\nLeverage 5x")
+    assert signal.take_profits == (D("0.4"), D("0.5"), D("0.6"))
+    assert signal.stop_loss == D("0.002")
+    assert signal.leverage == 5
+
+
+def test_tp_that_is_a_whole_number():
+    assert signal_from("Home/usdt\nLong\nTp 1\nSl 0.02").take_profits == (D("1"),)
+    assert signal_from("Home/usdt\nLong\nTp 10\nSl 0.02").take_profits == (D("10"),)
+    assert signal_from("Home/usdt\nLong\nTp 1.5\nSl 0.02").take_profits == (D("1.5"),)
+
+
+def test_percent_tp_is_not_a_price():
+    signal = signal_from("Ake/usdt\nLong position\nTp 40%\nSl 0.002")
+    assert signal.take_profits == ()
+    assert signal.stop_loss == D("0.002")
+
+
+def test_tp_mentioned_in_a_later_block_is_not_added():
+    text = "Ake/usdt\nLong position\nTp 0.4\nSl 0.002\n\nHome/usdt tp 0.6 hit 🔥"
+    assert signal_from(text).take_profits == (D("0.4"),)
+
+
+# --------------------------------------------------------------------------
+# Variations: leverage
+# --------------------------------------------------------------------------
+
+@pytest.mark.parametrize("line", [
+    "Leverage 5x", "leverage: 5", "Lev 5", "lev: x5", "5x", "x5", "Leverage: 5X",
+    "Leverage cross 5x", "Use 5x leverage",
+])
+def test_leverage_formats(line):
+    assert signal_from(f"Ake/usdt\nLong position\nEntry cmp\n{line}").leverage == 5
+
+
+def test_leverage_is_not_mistaken_for_a_price():
+    signal = signal_from("Ake/usdt long 20x\nTp 0.4\nSl 0.002")
+    assert signal.leverage == 20
+    assert signal.take_profits == (D("0.4"),)
+
+
+# --------------------------------------------------------------------------
+# Variations: pair formats and anchoring
+# --------------------------------------------------------------------------
+
+@pytest.mark.parametrize("written", [
+    "Ake/usdt", "AKE-USDT", "ake usdt", "$AKE", "AKEUSDT", "#AKE/USDT", "ake / usdt",
+    "AKEUSDT.P", "Ake/ustd", "🔥 AKE/USDT 🔥",
+])
+def test_pair_formats_all_normalise(written):
+    assert signal_from(f"{written}\nLong position\nEntry cmp").pair == "AKEUSDT"
+    assert normalize_pair(written) == "AKEUSDT"
+
+
+def test_normalize_pair_accepts_a_bare_coin():
+    assert normalize_pair("ake") == "AKEUSDT"
+    assert normalize_pair(" Ake ") == "AKEUSDT"
+    assert normalize_pair("1000pepe/usdt") == "1000PEPEUSDT"
+    assert normalize_pair("long position") is None
+    assert normalize_pair("0.4") is None
+
+
+def test_pair_and_direction_on_one_line():
+    assert signal_from("AKE/USDT LONG\nEntry cmp").pair == "AKEUSDT"
+    assert signal_from("Long ake/usdt\nEntry cmp").pair == "AKEUSDT"
+    assert signal_from("#AKE long 5x").pair == "AKEUSDT"
+    assert signal_from("Short BTC").pair == "BTCUSDT"
+
+
+def test_pair_below_the_direction():
+    assert signal_from("Long position\nAke/usdt\nEntry cmp").pair == "AKEUSDT"
+
+
+def test_nearest_pair_wins_even_without_blank_lines():
+    text = "still holding home/usdt\nNew signal\nAke/usdt\nLong position\nEntry cmp"
+    assert signal_from(text).pair == "AKEUSDT"
+
+
+def test_blank_lines_between_every_part():
+    text = "👉 still holding home/usdt\n\nNew singal\n\nAke/usdt\n\nLong position\n\nEntry cmp\n\nTp 0.4\n\nSl 0.002"
+    signal = signal_from(text)
+    assert signal.pair == "AKEUSDT"
+    assert signal.take_profits == (D("0.4"),)
+    assert signal.stop_loss == D("0.002")
+
+
+def test_values_above_the_signal_are_ignored():
+    text = "Home/usdt tp 1 hit 🔥 sl moved to 0.03\nNew signal\nAke/usdt\nLong position\nEntry cmp"
+    signal = signal_from(text)
+    assert signal.pair == "AKEUSDT"
+    assert signal.take_profits == ()
+    assert signal.stop_loss is None
+
+
+def test_bare_coin_on_its_own_line():
+    assert signal_from("Ake\nLong position\nEntry cmp").pair == "AKEUSDT"
+
+
+def test_bare_coin_must_be_listed_when_the_symbol_list_is_known():
+    known = {"AKEUSDT", "BTCUSDT"}
+    assert signal_from("AKE long entry cmp", known).pair == "AKEUSDT"
+    assert parse_post("Long setup loading", known).signal is None
+    assert parse_post("XYZ long entry cmp", known).signal is None
+
+
+def test_full_pair_is_kept_even_when_not_listed():
+    # The card will say "not tradable on Bitunix"; the parser still reports it.
+    assert signal_from("Xyz/usdt\nLong position", {"AKEUSDT"}).pair == "XYZUSDT"
+
+
+def test_everyday_words_are_not_coins():
+    assert parse_post("Long position").signal is None
+    assert parse_post("Long now guys").signal is None
+    assert parse_post("Buy now").signal is None
+
+
+# --------------------------------------------------------------------------
+# Variations: typos, casing, spacing, odd characters
+# --------------------------------------------------------------------------
+
+def test_typos_in_labels_and_words():
+    text = "New singal\n\nake/usdt\nLonng position\nEntery cmp\nTP 0.4\nStoploss 0.002\nLeverge 5x"
+    signal = signal_from(text)
+    assert signal.pair == "AKEUSDT"
+    assert signal.direction is Direction.LONG
+    assert signal.entry_kind is EntryKind.MARKET
+    assert signal.take_profits == (D("0.4"),)
+    assert signal.stop_loss == D("0.002")
+    assert signal.leverage == 5
+
+
+def test_casing_spacing_and_punctuation():
+    text = "  AKE / USDT  \n  SHORT   POSITION\nENTRY :  0.0030\nTP:0.002\nSL=0.0035\nLEVERAGE : 5 X"
+    signal = signal_from(text)
+    assert signal.pair == "AKEUSDT"
+    assert signal.direction is Direction.SHORT
+    assert signal.entry_price == D("0.003")
+    assert signal.take_profits == (D("0.002"),)
+    assert signal.stop_loss == D("0.0035")
+    assert signal.leverage == 5
+
+
+def test_emoji_and_bold_unicode_letters():
+    text = "🚀 𝗔𝗞𝗘/𝗨𝗦𝗗𝗧 🚀\n🟢 𝗟𝗼𝗻𝗴\n📍 Entry: CMP\n🎯 TP: 0.4\n🛑 SL: 0.002\n⚡ Leverage: 5x"
+    signal = signal_from(text)
+    assert signal.pair == "AKEUSDT"
+    assert signal.direction is Direction.LONG
+    assert signal.take_profits == (D("0.4"),)
+    assert signal.stop_loss == D("0.002")
+    assert signal.leverage == 5
+
+
+def test_stop_loss_labels():
+    for label in ("Sl", "SL:", "Stop loss", "stop-loss", "Stoploss", "Stop", "S/L"):
+        assert signal_from(f"Ake/usdt\nLong\n{label} 0.002").stop_loss == D("0.002"), label
+
+
+def test_number_formats():
+    signal = signal_from("Btc/usdt\nLong\nEntry 65,000\nTp 66,500.5\nSl $63,000")
+    assert signal.entry_price == D("65000")
+    assert signal.take_profits == (D("66500.5"),)
+    assert signal.stop_loss == D("63000")
+
+    signal = signal_from("Ake/usdt\nLong\nTp 0,4\nSl 0,002")   # decimal comma
+    assert signal.take_profits == (D("0.4"),)
+    assert signal.stop_loss == D("0.002")
+
+
+def test_numbers_in_commentary_are_not_values():
+    text = (
+        "Ake/usdt\nLong position\n"
+        "Non-stop pump for 3 days\n"
+        "Enter in 2 parts\n"
+        "Target will hit in 4 hours\n"
+        "Tp 0.4 in 2 days\n"
+        "Sl 0.002 (3% risk) keep it tight for 5 hours\n"
+        "Leverage is risky, max 3 trades\n"
+    )
+    signal = signal_from(text)
+    assert signal.entry_kind is None
+    assert signal.take_profits == (D("0.4"),)
+    assert signal.stop_loss == D("0.002")
+    assert signal.leverage is None
+
+
+def test_words_allowed_between_a_label_and_its_value():
+    signal = signal_from("Ake/usdt\nLong\nEntry price: 0.0026\nTp at 0.004 and 0.005\nStop loss below 0.002")
+    assert signal.entry_price == D("0.0026")
+    assert signal.take_profits == (D("0.004"), D("0.005"))
+    assert signal.stop_loss == D("0.002")
+    assert signal_from("Ake/usdt\nLong\nEntry (cmp/market)").entry_kind is EntryKind.MARKET
+
+
+def test_a_celebration_is_not_a_targets_heading():
+    signal = signal_from("Ake/usdt\nLong\nTargets smashed 🔥\n9000\nSl 0.002")
+    assert signal.take_profits == ()
+
+
+def test_one_line_signal():
+    signal = signal_from("ake/usdt long entry 0.0026 tp 0.004 sl 0.002 lev 5")
+    assert signal.entry_price == D("0.0026")
+    assert signal.take_profits == (D("0.004"),)
+    assert signal.stop_loss == D("0.002")
+    assert signal.leverage == 5
+
+
+# --------------------------------------------------------------------------
+# Things that must not become signals
+# --------------------------------------------------------------------------
+
+@pytest.mark.parametrize("text", [
+    "It has been a long week traders, still holding home/usdt",
+    "Home/usdt is a long term hold",
+    "Don't sell home/usdt",
+    "Closed long on home/usdt, nice profit",
+    "We are waiting for the market to settle before we buy anything, home/usdt still good",
+    "Home/usdt tp 1 hit 🔥🔥",
+    "Good morning traders",
+])
+def test_ordinary_talk_is_not_a_signal(text):
+    assert parse_post(text).signal is None
+
+
+def test_reason_says_what_is_missing():
+    assert parse_post("Ake/usdt\nEntry cmp\nTp 0.4").reason.startswith("no direction")
+    assert parse_post("Long position\nEntry cmp").reason.startswith("direction found")
+
+
+def test_link_text_is_ignored():
+    text = "Long position\nEntry cmp\nhttps://www.bitunix.com/trade/akeusdt"
+    assert parse_post(text).signal is None
+
+
+# --------------------------------------------------------------------------
+# mentioned_pairs
+# --------------------------------------------------------------------------
+
+def test_mentioned_pairs():
+    open_pairs = ["AKEUSDT", "HOMEUSDT"]
+    assert mentioned_pairs("👉 still holding home/usdt", open_pairs) == ["HOMEUSDT"]
+    assert mentioned_pairs("$AKE and HOMEUSDT both flying", open_pairs) == open_pairs
+    assert mentioned_pairs("Take profits now", open_pairs) == []   # "take" is not AKE
+    assert mentioned_pairs(None, open_pairs) == []

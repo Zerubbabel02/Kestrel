@@ -1,0 +1,5 @@
+# Milestone 1. Later milestones add telethon, aiogram and httpx when they are first used.
+aiosqlite>=0.22,<1
+python-dotenv>=1.2,<2
+tzdata>=2026.1        # timezone data; Windows does not ship its own
+pytest>=9,<10
