@@ -6,8 +6,12 @@ position tiers recorded from Bitunix on 2026-11-14 (tests/fixtures/bitunix/).
 
 The posts do not say what the market price was when they went out, and a
 plan depends on it. PRICES says which price each post is checked at and
-where that price comes from. Two of them are assumptions. When the real
-post times are known, put the real prices here.
+where that price comes from. The two ETH prices are real: what Bitunix
+showed in the minute the post went out. The post times of the other four
+are not known yet. When they are, put the real prices here; this command
+prints the price for a time:
+
+    python -m kestrel plan tests/samples/real/signal_eth_20x.txt --at "2026-11-10 05:12"
 
 Besides the fixed prices, every post is also run across a wide band of
 prices and several settings, and each plan must keep the promises listed in
@@ -37,10 +41,10 @@ PRICES = {
     "signal_home.txt": D("0.005078"),
     "signal_ta.txt": D("0.11577"),
     "signal_ain_no_direction.txt": D("0.11244"),
-    # Assumed: between the post's SL (2070) and its TP (2300).
-    "signal_eth_20x.txt": D("2150"),
-    # Assumed: the post says the earlier call just hit its SL at 2070, and its own SL is 1930.
-    "signal_eth_30x_pair_in_sentence.txt": D("2050"),
+    # Real. Posted 2026-11-10 05:12 Lagos time. Bitunix's candle for that minute opened here.
+    "signal_eth_20x.txt": D("2113.49"),
+    # Real. Posted 2026-11-10 17:22 Lagos time, after the earlier call had hit its SL at 2070.
+    "signal_eth_30x_pair_in_sentence.txt": D("2028.61"),
 }
 
 # What the plan must be at that price, with the brief's placeholder settings
@@ -56,7 +60,9 @@ EXPECTED = {
     # SL 26% away is past liquidation. TP is 4.4 times the price.
     "signal_ain_no_direction.txt": (5, CAPPED, "0.10795", DEFAULT, "0.12143", DEFAULT, "222"),
     # The two ETH posts are the only ones whose own SL and TP both survive.
+    # SL 2.1% away, TP 8.8% away (a 44% gain on the amount at 5x).
     "signal_eth_20x.txt": (5, CAPPED, "2070", SIGNAL, "2300", SIGNAL, "0.011"),
+    # SL 4.9% away, TP 13.4% away (a 67% gain on the amount at 5x).
     "signal_eth_30x_pair_in_sentence.txt": (5, CAPPED, "1930", SIGNAL, "2300", SIGNAL, "0.012"),
 }
 
@@ -140,8 +146,8 @@ async def test_at_the_signals_own_leverage(bitunix):
         "home": True,                        # 7x: SL 7.4% away, liquidation 13%
         "ta": False,                         # 6x: SL 20.5% away, liquidation 15.4%
         "ain_no_direction": False,           # 7x: SL 26% away, liquidation 13%
-        "eth_20x": True,                     # 20x: SL 3.7% away, liquidation 4.7%
-        "eth_30x_pair_in_sentence": False,   # 30x: SL 5.9% away, liquidation 3.0%. Liquidated before its own stop.
+        "eth_20x": True,                     # 20x: SL 2.1% away, liquidation 4.7%
+        "eth_30x_pair_in_sentence": False,   # 30x: SL 4.9% away, liquidation 3.0%. Liquidated before its own stop.
     }
 
 

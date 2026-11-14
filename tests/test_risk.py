@@ -348,6 +348,16 @@ def test_price_already_at_the_signal_tp_needs_a_second_look():
     assert p.take_profit == D("1.08") and "already reached" in change(p, "tp").reason
 
 
+def test_the_late_post_rules_judge_the_signals_values_not_the_owners():
+    # The same two late posts, but the owner typed a stop loss and a take profit on the card.
+    own_sl = plan(signal(leverage=5, stop_loss=D("1.05")), price="1", reference="1.10",
+                  edits=Edits(stop_loss=D("0.97")))
+    assert own_sl.findings == () and own_sl.stop_loss == D("0.97")
+    own_tp = plan(signal(leverage=5, take_profits=(D("0.95"),)), price="1", reference="0.90",
+                  edits=Edits(take_profit=D("1.2")))
+    assert own_tp.findings == () and own_tp.take_profit == D("1.2")
+
+
 # --------------------------------------------------------------------------
 # Take profit
 # --------------------------------------------------------------------------

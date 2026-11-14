@@ -197,6 +197,15 @@ Applied when the plan is built and again at execution time.
 | Balance check | Refuse if free balance is below the amount plus fees. |
 | `/pause` | Kill switch. Nothing executes until `/resume`. |
 
+### Posts found late
+
+Two rules for a signal the price has moved on from since it was posted. Both compare the live price with the price when the post went out (the slippage guard's reference price). Like the guards, they are checked when the card is built and again at Approve.
+
+- **The signal's own stop loss has already been hit: refuse.** If the signal's SL was on the correct side of the price when the post went out, and the price has gone through it since, the call is over. The card says so and Approve is refused; auto mode places nothing. This is not the "wrong side of the entry" case above: an SL that was already on the wrong side when the post went out never made sense, and it is replaced by the default SL.
+- **The signal's take profit has already been reached: second tap.** If the signal's TP was ahead of the price when the post went out, and the price has reached it since, the plan uses the default TP, manual Approve shows a warning and needs a second tap, and auto mode skips.
+
+Both rules judge the signal's values only. A stop loss or take profit the owner types on the card is the owner's own call and is checked like any other edit. They apply to market entries; a limit order's entry is its own price, so "price already past the SL: refuse" covers it. When the price at post time is not known, neither rule applies and the wrong-side rules above are used.
+
 **Core safety rule:** a live position must never exist without a stop loss on the exchange. See section 9.
 
 ---
@@ -275,7 +284,7 @@ Because TP and SL live on the exchange, open positions stay protected if the ser
 ## 10. Missed signals and restarts
 
 - On startup and after any reconnect, fetch channel posts newer than the last processed message ID.
-- Send cards for missed signals marked `LATE` with their age. They never auto-execute and the slippage guard applies.
+- Send cards for missed signals marked `LATE` with their age. They never auto-execute, and the slippage guard and the two "posts found late" rules of section 6 apply.
 - On startup, reconcile open positions and pending cards from the database.
 
 ---
