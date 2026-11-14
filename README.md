@@ -10,14 +10,14 @@ Full specification: [BUILD_BRIEF.md](BUILD_BRIEF.md)
 
 ## Status
 
-Milestones 1 and 2 are built. The bot reads public prices from Bitunix. It does not connect to Telegram yet, and nothing in the code can place a real order.
+Milestones 1 to 3 are built. The control bot runs in Telegram: you make a trade card with `/trade`, edit it, approve it, and the paper broker trades it at live Bitunix prices. The bot does not read the signal channel yet, so for now every card is one you make yourself. Nothing in the code can place a real order.
 
 | # | Milestone | State |
 |---|---|---|
 | 1 | Skeleton and parser | Done |
 | 2 | Market data and paper broker | Done |
-| 3 | Control bot | Next |
-| 4 | Listener | |
+| 3 | Control bot | Done |
+| 4 | Listener | Next |
 | 5 | Night auto mode | |
 | 6 | Live broker (only when the owner asks) | |
 | 7 | Deployment | |
@@ -50,9 +50,49 @@ You need Python 3.11 or newer. All commands are run from the project folder.
    .venv\Scripts\python -m pytest
    ```
 
-No `.env` file, Telegram account or Bitunix key is needed for Milestones 1 and 2. The tests need no internet connection. The `plan` and `check` commands do, because they ask Bitunix for prices.
+The tests need no `.env` file, no Telegram account and no internet connection. The `plan` and `check` commands need the internet, because they ask Bitunix for prices. Only `run` needs a `.env` file, with the two values from the next section. No Bitunix key is needed for anything yet.
+
+## Setting up the control bot
+
+The control bot is a Telegram bot of your own. It needs two values in a file called `.env`.
+
+1. **Create the bot.** In Telegram, open a chat with `@BotFather` (the one with the blue tick) and send `/newbot`. Give it a name, then a username that ends in `bot`. BotFather answers with a token that looks like `1234567890:AAH...`. Treat it like a password: whoever has it controls the bot.
+
+2. **Find your numeric Telegram ID.** It is a number such as `123456789`, not your @username. Either:
+   - send any message to `@userinfobot`, which answers with your ID, or
+   - without a third party: send your new bot any message, then open `https://api.telegram.org/botTOKEN/getUpdates` in a browser, with your token in place of `TOKEN`. Your ID is the number after `"from":{"id":`.
+
+3. **Write both into `.env`.** Copy the template and fill in the two lines:
+
+   ```powershell
+   Copy-Item .env.example .env
+   notepad .env
+   ```
+
+   ```
+   TG_BOT_TOKEN=1234567890:AAH...
+   OWNER_ID=123456789
+   ```
+
+   `.env` is never committed to git. `python -m kestrel check` shows which values are filled in, without printing them.
+
+4. **Open your bot's chat and press Start.** A bot may only write to someone who has started it.
 
 ## What you can run today
+
+**Run the bot.** This starts the control bot and the paper broker. It runs until you press Ctrl+C:
+
+```powershell
+.venv\Scripts\python -m kestrel run
+```
+
+The bot says hello in Telegram. Send it `/start` for the list of commands, or make a first card:
+
+```
+/trade ETH long entry cmp lev 5
+```
+
+The section "The control bot" below describes the card and every command.
 
 **Test the parser on a post.** Give it a text file holding one post:
 
@@ -104,11 +144,112 @@ The word after each value says where it came from: `signal`, `default`, `edited`
 | `--price 0.00263` | Plans at a price you choose. |
 | `--amount 20` | Uses this amount in USDT instead of `DEFAULT_AMOUNT_USDT`. |
 
-**Check the setup.** Shows which `.env` values are filled in (names only, never the values), creates the database, lists every setting, reports any clash between settings, and says whether Bitunix can be reached:
+**Check the setup.** Shows which `.env` values are filled in (names only, never the values), whether the control bot has what it needs, creates the database, lists every setting, reports any clash between settings, and says whether Bitunix can be reached:
 
 ```powershell
 .venv\Scripts\python -m kestrel check
 ```
+
+## The control bot
+
+The bot talks to one person: the Telegram user whose ID is `OWNER_ID`, in the private chat. Anyone else who finds the bot gets no answer at all.
+
+### The card
+
+Every signal becomes a card. This one came from `/trade ETH long entry cmp lev 5`:
+
+```
+PAPER · MANUAL
+ETHUSDT LONG
+Manual trade · posted 14 Nov 16:00
+  ETH long entry cmp lev 5
+Pair: ETHUSDT (signal)
+Direction: LONG (signal)
+Entry: market, about 1853.59 (signal)
+TP: 2001.87 (default)
+SL: 1779.45 (default)
+Leverage: 5x (signal)
+Amount: 5 USDT (default)
+
+Position: 24.1 USDT (0.013 ETH)
+Liquidation: about 1487.33
+Loss at SL: 0.99 USDT
+Gain at TP: 1.9 USDT
+Price now: 1853.59 at 16:00:34
+Moved: 0% since the post
+
+Waiting for your answer until 16:30.
+
+[ Amount ] [ Leverage ]
+[ Entry ] [ TP ] [ SL ]
+[ ✅ Approve ] [ ❌ Reject ]
+```
+
+- The first line holds the badges: `PAPER` or `LIVE`, then `MANUAL`, `LATE`, `DIRECTION INFERRED` or `PAIR INFERRED` when they apply. A post is `LATE` when it was more than 60 seconds old when the bot first saw it.
+- The word after each value says where it came from: `signal`, `default`, `edited` or `capped`. A value that was given but not used shows what it was and why, on the line below it.
+- Under the numbers the card lists what stands in the way of the trade, in three groups: **Cannot be placed**, **Needs a second tap on Approve**, and **Notes**.
+- A pair that Bitunix does not list still gets a card. It says "not tradable on Bitunix" and has only the Reject button.
+
+The prices on a card are from the moment it was last drawn. The card is drawn again each time you edit it or tap Approve.
+
+### Editing
+
+Tap **Amount**, **Leverage**, **Entry**, **TP** or **SL**. The bot asks for the new value and takes your next message as the answer. The same card is then redrawn in place.
+
+- For Entry, a number makes a limit order at that price, and `market` goes back to a market order.
+- `reset` takes your own edit away again, so the card returns to the signal's value or the default.
+- `/cancel` drops the question and changes nothing.
+- A stop loss or take profit that cannot be used (on the wrong side of the entry, or too close to liquidation) is not saved. The bot says why.
+
+### Approve, Reject and expiry
+
+**Approve** works the plan out again at that moment and runs every guard again. Then one of three things happens:
+
+- **Nothing stands in the way:** the paper broker places the order and the bot reports it.
+- **Something refuses the trade** (trading is paused, a position is already open on the pair, the balance is too low, the call is over): nothing is placed, a pop-up says why, and the card stays open. After you have fixed the cause, Approve works.
+- **A warning** (the price has run more than `SLIPPAGE_LIMIT_PCT`, or has already reached the signal's take profit): nothing is placed, a pop-up shows the warning, and the button changes to **⚠️ Approve anyway**. A second tap within two minutes places the order. After two minutes, or after an edit, the bot warns again with fresh numbers.
+
+A stop loss or take profit that you typed is never swapped for a default behind your back. If the price moves through it while the card waits, Approve is refused until you type another one.
+
+**Reject** closes the card. A card that gets no answer within `CARD_TTL_MIN` **expires** and can never execute. Working on a card (an edit, or an Approve that was refused or answered with a warning) gives it its full time again. A closed card keeps its text and loses its buttons.
+
+### After the order
+
+- When the order is placed, the bot reports the fill price, the quantity, the fee, the TP and SL, and the time each stage took (posted → detected → card sent → approved → order confirmed).
+- A limit order is reported when it is placed, when it fills, and when it is cancelled after `LIMIT_TTL_MIN`.
+- When a position closes, the bot reports how it ended (take profit, stop loss, liquidation, `MAX_HOLD_HOURS`, or `/close`) and the result after fees.
+
+### Manual trades
+
+Send `/trade` followed by the trade, or a photo with the trade as its caption:
+
+```
+/trade AKE long entry cmp tp 0.4 sl 0.002 lev 5 amt 10
+```
+
+- The same parser reads it, so a whole post pasted after `/trade` works too.
+- If the pair or the direction is missing, the bot asks for it.
+- `amt 10` sets the amount. Only a manual trade can do that. A channel post never sets the stake.
+- A photo is kept as a reference: the card hangs under it as a reply. The bot does not read text out of pictures.
+
+### Commands
+
+| Command | What it does |
+|---|---|
+| `/start` | Says what the bot does and lists the commands. |
+| `/status` | Mode, pause switch, auto state, open positions, waiting cards, free balance, today's result. |
+| `/positions` | Open positions and waiting limit orders, with the result so far. |
+| `/trade <text>` | Makes a card for a trade of your own. |
+| `/close <pair>` | Closes the position on that pair at the market price, or cancels its waiting limit order. Works while paused. |
+| `/stats` | Wins, losses, win rate, average win and loss, total after fees, and expectancy. Your trades and the baseline book are shown apart, each led by its number of closed trades. |
+| `/export` | Sends two CSV files: every signal and every trade. The `signal_id` column links them. |
+| `/settings` | Lists every setting. Changed ones are marked `*`. |
+| `/set <KEY> <value>` | Changes a setting. `/set KEY` alone explains that setting. |
+| `/pause`, `/resume` | The kill switch. While paused, nothing executes. |
+| `/auto on`, `/auto off` | Sets the night auto switch. Auto-execution itself is Milestone 5, so for now the switch changes nothing. |
+| `/paper` | Paper mode. It is the only mode there is so far. |
+| `/live confirm` | Answers that live trading is not built yet (Milestone 6). The mode stays `paper`. |
+| `/cancel` | Drops the question the bot is asking. |
 
 ## Layout
 
@@ -117,18 +258,23 @@ The word after each value says where it came from: `signal`, `default`, `edited`
 | [kestrel/parser.py](kestrel/parser.py) | Turns the text of a post into a `Signal`, or says why it is not one. |
 | [kestrel/market.py](kestrel/market.py) | Bitunix public data: trading pairs, prices, position tiers, past prices. No API key. |
 | [kestrel/risk.py](kestrel/risk.py) | Turns a `Signal` into a `TradePlan`, with all fallbacks, and checks the guards. |
+| [kestrel/bot.py](kestrel/bot.py) | The control bot: cards, edits, Approve and Reject, manual trades, commands. |
+| [kestrel/cards.py](kestrel/cards.py) | The words of a card and of the trade reports. No Telegram in it, only text. |
+| [kestrel/stats.py](kestrel/stats.py) | The numbers behind `/stats` and the CSV files behind `/export`. |
 | [kestrel/brokers/paper.py](kestrel/brokers/paper.py) | The paper broker: simulated trades at live prices. |
 | [kestrel/brokers/base.py](kestrel/brokers/base.py) | What every broker can do. The live broker will follow the same interface. |
-| [kestrel/models.py](kestrel/models.py) | The data shapes: `Signal`, `TradePlan`, `Trade` and the smaller ones. |
+| [kestrel/models.py](kestrel/models.py) | The data shapes: `Signal`, `TradePlan`, `Trade`, `Card` and the smaller ones. |
 | [kestrel/config.py](kestrel/config.py) | Loads secrets from `.env`. Lists every runtime setting with its default and its validation. |
-| [kestrel/store.py](kestrel/store.py) | SQLite storage: settings, signals, trades, bookkeeping, event log. |
-| [kestrel/main.py](kestrel/main.py) | The `check`, `parse` and `plan` commands, and logging. |
-| [tests/](tests/) | Tests for all of the above. |
+| [kestrel/store.py](kestrel/store.py) | SQLite storage: settings, signals, trades, cards, bookkeeping, event log. |
+| [kestrel/main.py](kestrel/main.py) | The `run`, `check`, `parse` and `plan` commands, and logging. |
+| [tests/](tests/) | Tests for all of the above. Telegram and Bitunix are both played by fakes in [tests/conftest.py](tests/conftest.py). |
 | [tests/samples/real/](tests/samples/real/) | Real posts from the channel, one per file. |
 | [tests/fixtures/bitunix/](tests/fixtures/bitunix/) | Real Bitunix answers recorded on 2026-11-14, so the tests need no network. |
 | [.env.example](.env.example) | Template for the secrets file. |
 
-Still to come, each in its milestone: `bot.py`, `listener.py`, `auto.py`, `brokers/bitunix.py`.
+`cards.py` and `stats.py` are not in the brief's module table. They were split out of `bot.py` to keep it readable.
+
+Still to come, each in its milestone: `listener.py`, `auto.py`, `brokers/bitunix.py`.
 
 ## How the parser reads a post
 
@@ -169,6 +315,7 @@ Guards are checked when a plan is built and again at the moment of execution. Ea
 | The price is at or past the plan's stop loss | Refused |
 | The price has gone through the signal's own stop loss since the post | Refused: the call is over |
 | The pair is not listed, not open, or not tradable through the API | Refused |
+| A stop loss or take profit you typed on the card can no longer be used | Refused until you type another |
 | The price has run more than `SLIPPAGE_LIMIT_PCT` in the trade's direction | Needs a second tap. Auto mode skips. |
 | The price has already reached the signal's take profit | Needs a second tap. Auto mode skips. |
 | `MAX_AUTO_TRADES_PER_NIGHT` or `DAILY_LOSS_LIMIT_USDT` reached | Auto mode only: refused |
@@ -239,9 +386,20 @@ Paper broker:
 - Between two price checks a quick spike can be missed. After a gap, a one-minute candle that touched both the SL and the TP counts as the SL.
 - Funding fees are not simulated.
 
+Control bot:
+
+- Anything you send while the bot is not running is dropped when it starts again. This is on purpose: a tap or a `/close` from hours ago should not act late. The bot says so in its hello message.
+- A question the bot is asking (a new value, a missing pair) and a pending "Approve anyway" are kept in memory only. After a restart, tap the button again.
+- A card does not refresh by itself. Its prices are from the last time it was drawn. Approve always works from fresh prices.
+- A limit entry more than `SLIPPAGE_LIMIT_PCT` away from the market price gets the slippage warning, also when you typed that entry yourself.
+- `/stats` calls fewer than 30 closed trades a small sample. The 30 is a rule of thumb in [kestrel/stats.py](kestrel/stats.py), not a setting.
+- The channel name on a card reads "Signal channel" until the listener exists.
+
 ## Safety
 
 - Secrets live in a `.env` file that is never committed.
 - The Telegram session file and the database are never committed.
+- The control bot answers only `OWNER_ID`, and only in the private chat.
+- Nothing executes without a tap on Approve, and Approve runs every guard again first.
 - Live trading stays off until two separate switches are turned on.
 - Nothing built so far can place a real order. The paper broker only writes to the local database.

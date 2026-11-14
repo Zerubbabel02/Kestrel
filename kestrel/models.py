@@ -10,7 +10,7 @@ from __future__ import annotations
 import json
 from collections.abc import Mapping
 from dataclasses import asdict, dataclass, field
-from datetime import datetime
+from datetime import datetime, timedelta
 from decimal import Decimal
 from enum import StrEnum
 
@@ -56,6 +56,11 @@ class Signal:
     def is_inferred(self) -> bool:
         """True when the pair or the direction was worked out, not stated. Never auto-execute these."""
         return self.direction_inferred or self.pair_inferred
+
+
+# A post older than this when the bot first sees it is LATE (brief, section 4).
+# A late signal gets the badge on its card and never auto-executes.
+LATE_AFTER = timedelta(seconds=60)
 
 
 @dataclass(frozen=True)
@@ -269,9 +274,56 @@ def plan_record(plan: TradePlan) -> dict:
     return json.loads(json.dumps(asdict(plan), default=str))
 
 
+# --------------------------------------------------------------------------
+# Cards (a signal waiting for the owner's answer in the control bot)
+# --------------------------------------------------------------------------
+
+class CardStatus(StrEnum):
+    WAITING = "waiting"     # sent, and its buttons still work
+    EXECUTED = "executed"   # approved, and the order was placed
+    REJECTED = "rejected"
+    EXPIRED = "expired"     # no answer within CARD_TTL_MIN; it can never execute
+
+
+@dataclass(frozen=True)
+class Card:
+    """One signal card in the owner's chat, as saved in the database.
+
+    The card holds what the signal does not: the owner's edits, the price
+    when the post went out, and the times of each stage.
+    """
+
+    id: int                              # 0 until the store has saved it
+    signal_id: int
+    status: CardStatus
+    created_at: datetime
+    expires_at: datetime                 # a waiting card expires at this time
+    edits: Edits = Edits()
+    reference: Decimal | None = None     # the market price when the post went out, if known
+    text: str = ""                       # the card as last shown, kept so a closed card needs no new prices
+    chat_id: int | None = None
+    message_id: int | None = None        # the Telegram message that shows the card
+    sent_at: datetime | None = None
+    approved_at: datetime | None = None
+    closed_at: datetime | None = None    # when it was executed (the order was confirmed), rejected or expired
+    trade_id: int | None = None
+
+
 def plain(value: Decimal) -> str:
     """A Decimal as ordinary text: no exponent, no trailing zeros (0.00200 -> '0.002')."""
     text = format(value, "f")
     if "." in text:
         text = text.rstrip("0").rstrip(".")
     return text
+
+
+def usdt(value: Decimal) -> str:
+    """An amount of money for the owner to read, to the cent: '1.03 USDT'."""
+    cents = value.quantize(Decimal("0.01"))
+    return plain(abs(cents) if cents == 0 else cents) + " USDT"   # never "-0 USDT"
+
+
+def signed(value: Decimal) -> str:
+    """A result in USDT with its sign: '+1.96 USDT', '-1.03 USDT', '0 USDT'."""
+    text = usdt(value)
+    return text if text.startswith(("-", "0 ")) else "+" + text

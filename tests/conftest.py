@@ -3,11 +3,16 @@
 import asyncio
 import inspect
 import json
-from datetime import datetime, timedelta
+import re
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import httpx
 import pytest
+from aiogram.client.session.base import BaseSession
+from aiogram.exceptions import TelegramBadRequest
+from aiogram.methods import AnswerCallbackQuery, EditMessageText, GetMe, SendDocument, SendMessage
+from aiogram.types import Chat, Message, User
 
 from kestrel import market as market_module
 from kestrel.config import default_settings
@@ -147,6 +152,135 @@ class FakeBitunix:
 @pytest.fixture
 def bitunix():
     return FakeBitunix()
+
+
+_TELEGRAM_TAGS = {"b", "i", "u", "s", "code", "pre", "blockquote"}
+_TAG = re.compile(r"<(/?)([a-z-]+)>")
+_ENTITY = re.compile(r"&(?:lt|gt|amp|quot|#\d+|#x[0-9a-fA-F]+);")
+
+
+def check_telegram_html(text: str) -> None:
+    """Fail the way Telegram would on text it cannot parse ("can't parse entities").
+
+    Telegram's HTML is strict: only a few tags, each one closed in order, and
+    every other "<" or "&" written as an entity. The real Telegram refuses a
+    message that breaks this, so the fake one must not let it through.
+    """
+    open_tags = []
+    for closing, name in _TAG.findall(text):
+        assert name in _TELEGRAM_TAGS, f"Telegram does not know <{name}>: {text!r}"
+        if not closing:
+            open_tags.append(name)
+        else:
+            assert open_tags and open_tags.pop() == name, f"</{name}> closes nothing: {text!r}"
+    assert not open_tags, f"<{open_tags[-1]}> is never closed: {text!r}"
+    rest = _ENTITY.sub("", _TAG.sub("", text))
+    assert "<" not in rest and "&" not in rest, f"a bare < or & in: {text!r}"
+
+
+class FakeTelegram(BaseSession):
+    """Stands in for Telegram, so no test needs a bot token or the network.
+
+    The control bot is given this instead of a real connection. It records
+    every call the bot makes and keeps each message as the owner would see it
+    now: its latest text and the buttons under it. Like Telegram, it refuses
+    text that is not valid Telegram HTML and button data longer than 64 bytes.
+    """
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.calls: list = []                 # every Telegram method the bot called, in order
+        self.messages: dict[int, dict] = {}   # message ID -> {"text", "buttons", "reply_to"}
+        self.sent: list[int] = []             # IDs of the messages the bot sent, oldest first
+        self.failures: list[Exception] = []   # each call raises the next one, until the list is empty
+        self._next_id = 1000
+
+    async def make_request(self, bot, method, timeout=None):
+        self.calls.append(method)
+        if self.failures:
+            raise self.failures.pop(0)
+        if isinstance(method, GetMe):
+            return User(id=bot.id, is_bot=True, first_name="Kestrel", username="kestrel_test_bot")
+        if isinstance(method, (SendMessage, SendDocument, EditMessageText)):
+            text = getattr(method, "text", None) or getattr(method, "caption", None) or ""
+            check_telegram_html(text)
+            assert len(text) <= (1024 if isinstance(method, SendDocument) else 4096), "too long for Telegram"
+            for row in self._buttons(method.reply_markup):
+                assert all(len(data.encode()) <= 64 for _, data in row), "button data over 64 bytes"
+        if isinstance(method, AnswerCallbackQuery):
+            assert len(method.text or "") <= 200, "a pop-up may be 200 characters at most"
+        if isinstance(method, (SendMessage, SendDocument)):
+            self._next_id += 1
+            reply = method.reply_parameters
+            self.messages[self._next_id] = {
+                "text": getattr(method, "text", None) or method.caption or "",
+                "buttons": self._buttons(method.reply_markup),
+                "reply_to": reply.message_id if reply else None,
+            }
+            self.sent.append(self._next_id)
+            return self._message(self._next_id, method.chat_id)
+        if isinstance(method, EditMessageText):
+            shown = self.messages[method.message_id]
+            changed = {"text": method.text, "buttons": self._buttons(method.reply_markup)}
+            if all(shown[key] == value for key, value in changed.items()):
+                raise TelegramBadRequest(method=method, message="Bad Request: message is not modified")
+            shown.update(changed)
+            return self._message(method.message_id, method.chat_id)
+        return True
+
+    async def stream_content(self, *args, **kwargs):
+        yield b""
+
+    async def close(self) -> None:
+        pass
+
+    @staticmethod
+    def _message(message_id: int, chat_id: int) -> Message:
+        return Message(message_id=message_id, date=datetime.now(timezone.utc),
+                       chat=Chat(id=chat_id, type="private"))
+
+    @staticmethod
+    def _buttons(markup) -> list[list[tuple[str, str]]]:
+        """The rows of buttons as (label, data) pairs. No markup means no buttons."""
+        if markup is None:
+            return []
+        return [[(button.text, button.callback_data) for button in row] for row in markup.inline_keyboard]
+
+    # What the tests ask about.
+
+    def count(self, kind) -> int:
+        return sum(1 for call in self.calls if isinstance(call, kind))
+
+    @property
+    def texts(self) -> list[str]:
+        """The current text of every message the bot sent, oldest first."""
+        return [self.messages[message_id]["text"] for message_id in self.sent]
+
+    @property
+    def last(self) -> str:
+        return self.texts[-1]
+
+    def labels(self, message_id: int) -> list[list[str]]:
+        return [[label for label, _ in row] for row in self.messages[message_id]["buttons"]]
+
+    def data(self, message_id: int, label: str) -> str:
+        """What tapping the button with this label sends back to the bot."""
+        for row in self.messages[message_id]["buttons"]:
+            for text, data in row:
+                if label in text:
+                    return data
+        raise AssertionError(f"no button {label!r} on message {message_id}: {self.labels(message_id)}")
+
+    @property
+    def alerts(self) -> list[str]:
+        """The text of every answer to a button tap, pop-ups and quiet ones alike."""
+        return [call.text or "" for call in self.calls if isinstance(call, AnswerCallbackQuery)]
+
+    @property
+    def documents(self) -> list[tuple[str, str]]:
+        """Each file the bot sent, as (file name, contents)."""
+        return [(call.document.filename, call.document.data.decode("utf-8-sig"))
+                for call in self.calls if isinstance(call, SendDocument)]
 
 
 @pytest.fixture(autouse=True)

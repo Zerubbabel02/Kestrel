@@ -6,8 +6,9 @@ Times are stored as UTC text (ISO 8601). Prices are stored as text too, so a
 `Decimal` comes back exactly as it went in.
 
 The `trades` table holds every order a broker took, paper or live, with the
-plan it was opened from. A table for cards that are still waiting for an
-answer arrives with the control bot in Milestone 3.
+plan it was opened from. The `cards` table holds every signal card the control
+bot sent: the owner's edits, whether it is still waiting for an answer, and
+the time of each stage.
 
 The two `..._inferred` columns of `signals` come back as `Signal.is_inferred`.
 A signal with that flag must wait for Approve and never auto-execute
@@ -29,7 +30,10 @@ import aiosqlite
 from .config import SETTINGS, default_settings, parse_setting, setting_text
 from .models import (
     Book,
+    Card,
+    CardStatus,
     Direction,
+    Edits,
     EntryKind,
     ExitReason,
     Signal,
@@ -134,6 +138,30 @@ MIGRATIONS = [
     );
 
     CREATE INDEX trades_by_status ON trades (status);
+    """,
+    # Version 4: the signal cards of the control bot. A card is `waiting`
+    # until the owner approves or rejects it, or until it expires. `edits`
+    # holds what the owner changed on it, `reference` the market price when
+    # the post went out, and `text` the card as it was last shown.
+    """
+    CREATE TABLE cards (
+        id          INTEGER PRIMARY KEY,
+        signal_id   INTEGER NOT NULL REFERENCES signals (id),
+        status      TEXT NOT NULL CHECK (status IN ('waiting', 'executed', 'rejected', 'expired')),
+        created_at  TEXT NOT NULL,
+        expires_at  TEXT NOT NULL,
+        edits       TEXT NOT NULL DEFAULT '{}',
+        reference   TEXT,
+        text        TEXT NOT NULL DEFAULT '',
+        chat_id     INTEGER,
+        message_id  INTEGER,
+        sent_at     TEXT,
+        approved_at TEXT,
+        closed_at   TEXT,
+        trade_id    INTEGER REFERENCES trades (id)
+    );
+
+    CREATE INDEX cards_by_status ON cards (status);
     """,
 ]
 
@@ -272,6 +300,71 @@ def _trade(row: aiosqlite.Row) -> Trade:
         exit_reason=ExitReason(row["exit_reason"]) if row["exit_reason"] else None,
         pnl=_price(row["pnl"]),
         plan=json.loads(row["plan"]),
+    )
+
+
+def _edits_text(edits: Edits) -> str:
+    """The owner's edits as JSON. Only the values that were changed are written."""
+    values: dict[str, Any] = {}
+    if edits.amount is not None:
+        values["amount"] = _price_text(edits.amount)
+    if edits.leverage is not None:
+        values["leverage"] = edits.leverage
+    if edits.entry is not None:
+        values["entry"] = "market" if edits.entry is EntryKind.MARKET else _price_text(edits.entry)
+    if edits.take_profit is not None:
+        values["take_profit"] = _price_text(edits.take_profit)
+    if edits.stop_loss is not None:
+        values["stop_loss"] = _price_text(edits.stop_loss)
+    return json.dumps(values)
+
+
+def _edits(text: str) -> Edits:
+    values = json.loads(text)
+    entry = values.get("entry")
+    return Edits(
+        amount=_price(values.get("amount")),
+        leverage=values.get("leverage"),
+        entry=EntryKind.MARKET if entry == "market" else _price(entry),
+        take_profit=_price(values.get("take_profit")),
+        stop_loss=_price(values.get("stop_loss")),
+    )
+
+
+def _card_columns(card: Card) -> dict[str, Any]:
+    return {
+        "signal_id": card.signal_id,
+        "status": card.status.value,
+        "created_at": _time_text(card.created_at),
+        "expires_at": _time_text(card.expires_at),
+        "edits": _edits_text(card.edits),
+        "reference": _price_text(card.reference),
+        "text": card.text,
+        "chat_id": card.chat_id,
+        "message_id": card.message_id,
+        "sent_at": _opt_time_text(card.sent_at),
+        "approved_at": _opt_time_text(card.approved_at),
+        "closed_at": _opt_time_text(card.closed_at),
+        "trade_id": card.trade_id,
+    }
+
+
+def _card(row: aiosqlite.Row) -> Card:
+    return Card(
+        id=row["id"],
+        signal_id=row["signal_id"],
+        status=CardStatus(row["status"]),
+        created_at=datetime.fromisoformat(row["created_at"]),
+        expires_at=datetime.fromisoformat(row["expires_at"]),
+        edits=_edits(row["edits"]),
+        reference=_price(row["reference"]),
+        text=row["text"],
+        chat_id=row["chat_id"],
+        message_id=row["message_id"],
+        sent_at=_opt_time(row["sent_at"]),
+        approved_at=_opt_time(row["approved_at"]),
+        closed_at=_opt_time(row["closed_at"]),
+        trade_id=row["trade_id"],
     )
 
 
@@ -452,9 +545,54 @@ class Store:
             row = await cursor.fetchone()
         return _signal_record(row) if row else None
 
-    async def count_signals(self) -> int:
-        async with self._db.execute("SELECT COUNT(*) FROM signals") as cursor:
+    async def count_signals(self, source: str | None = None) -> int:
+        """How many signals are saved. `source` counts only the "channel" or only the "manual" ones."""
+        query, values = "SELECT COUNT(*) FROM signals", ()
+        if source is not None:
+            query, values = query + " WHERE source = ?", (source,)
+        async with self._db.execute(query, values) as cursor:
             return (await cursor.fetchone())[0]
+
+    async def all_signals(self) -> list[SignalRecord]:
+        """Every saved signal, oldest first. For /export."""
+        async with self._db.execute("SELECT * FROM signals ORDER BY id") as cursor:
+            return [_signal_record(row) for row in await cursor.fetchall()]
+
+    # ----------------------------------------------------------------------
+    # Cards
+    # ----------------------------------------------------------------------
+
+    async def add_card(self, card: Card) -> Card:
+        """Save a new card and return it with its ID filled in."""
+        columns = _card_columns(card)
+        names = ", ".join(columns)
+        marks = ", ".join("?" for _ in columns)
+        cursor = await self._db.execute(
+            f"INSERT INTO cards ({names}) VALUES ({marks})", tuple(columns.values())
+        )
+        await self._db.commit()
+        return replace(card, id=cursor.lastrowid)
+
+    async def save_card(self, card: Card) -> None:
+        """Write a card's current values over its saved row."""
+        columns = _card_columns(card)
+        assignments = ", ".join(f"{name} = ?" for name in columns)
+        await self._db.execute(
+            f"UPDATE cards SET {assignments} WHERE id = ?", (*columns.values(), card.id)
+        )
+        await self._db.commit()
+
+    async def get_card(self, card_id: int) -> Card | None:
+        async with self._db.execute("SELECT * FROM cards WHERE id = ?", (card_id,)) as cursor:
+            row = await cursor.fetchone()
+        return _card(row) if row else None
+
+    async def waiting_cards(self) -> list[Card]:
+        """The cards still waiting for the owner's answer, oldest first."""
+        async with self._db.execute(
+            "SELECT * FROM cards WHERE status = 'waiting' ORDER BY id"
+        ) as cursor:
+            return [_card(row) for row in await cursor.fetchall()]
 
     # ----------------------------------------------------------------------
     # Trades
@@ -496,6 +634,11 @@ class Store:
             query += " AND book = ?"
             values.append(book.value)
         async with self._db.execute(query + " ORDER BY id", values) as cursor:
+            return [_trade(row) for row in await cursor.fetchall()]
+
+    async def all_trades(self) -> list[Trade]:
+        """Every saved trade of both books, oldest first. For /export."""
+        async with self._db.execute("SELECT * FROM trades ORDER BY id") as cursor:
             return [_trade(row) for row in await cursor.fetchall()]
 
     async def closed_trades(self, book: Book, *, mode: str | None = None,

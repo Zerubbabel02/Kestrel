@@ -5,7 +5,7 @@ from decimal import Decimal as D
 import pytest
 
 from kestrel.models import Direction, EntryKind
-from kestrel.parser import mentioned_pairs, normalize_pair, parse_post
+from kestrel.parser import mentioned_pairs, normalize_pair, parse_post, stated_parts
 
 
 def signal_from(text, known_symbols=None):
@@ -519,3 +519,25 @@ def test_mentioned_pairs():
     assert mentioned_pairs("$AKE and HOMEUSDT both flying", open_pairs) == open_pairs
     assert mentioned_pairs("Take profits now", open_pairs) == []   # "take" is not AKE
     assert mentioned_pairs(None, open_pairs) == []
+
+
+# --------------------------------------------------------------------------
+# stated_parts: what a manual trade says when it is not a whole signal
+# --------------------------------------------------------------------------
+
+def test_stated_parts_finds_the_pair_or_the_direction_a_text_does_state():
+    known = {"AKEUSDT", "ETHUSDT"}
+    assert stated_parts("AKE entry cmp tp 0.4 sl 0.002", known) == ("AKEUSDT", None)
+    assert stated_parts("long entry cmp tp 0.4", known) == (None, Direction.LONG)
+    assert stated_parts("sell entry cmp tp 0.4", known) == (None, Direction.SHORT)
+    assert stated_parts("tp 0.4 sl 0.002", known) == (None, None)
+    assert stated_parts("", known) == (None, None)
+    assert stated_parts(None) == (None, None)
+
+
+def test_stated_parts_never_guesses_between_two_coins():
+    known = {"AKEUSDT", "ETHUSDT"}
+    assert stated_parts("ake eth tp 0.4 short", known) == (None, Direction.SHORT)
+    assert stated_parts("ake/usdt and eth tp 0.4", known) == ("AKEUSDT", None)   # written in full wins
+    assert stated_parts("doge tp 0.4", known) == (None, None)                    # not a coin Bitunix lists
+    assert stated_parts("doge/usdt tp 0.4", known) == ("DOGEUSDT", None)         # in full: the card will say so

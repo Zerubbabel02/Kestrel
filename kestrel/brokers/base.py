@@ -7,6 +7,7 @@ is active.
 
 from __future__ import annotations
 
+from collections.abc import Awaitable, Callable
 from decimal import Decimal
 from typing import Protocol
 
@@ -19,6 +20,10 @@ class BrokerError(Exception):
 
 class Broker(Protocol):
     mode: str   # "paper" or "live"
+
+    # Each of these is called with a trade whenever one fills, closes or is
+    # cancelled. The control bot adds itself here to report results to the owner.
+    listeners: list[Callable[[Trade], Awaitable[None]]]
 
     async def balance(self) -> Decimal:
         """Free balance in USDT: what is not tied up in positions or waiting orders."""

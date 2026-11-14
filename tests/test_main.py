@@ -1,10 +1,13 @@
 """Command-line tests: `plan` and `check`, with Bitunix played by FakeBitunix."""
 
 import asyncio
+import signal
 from datetime import datetime, timezone
 
 import httpx
 import pytest
+from aiogram.exceptions import TelegramUnauthorizedError
+from aiogram.methods import GetUpdates, SendMessage
 
 import kestrel.main as cli
 from kestrel import config
@@ -12,7 +15,7 @@ from kestrel.config import Secrets
 from kestrel.market import Market
 from kestrel.store import Store
 
-from conftest import SAMPLES
+from conftest import SAMPLES, FakeTelegram
 
 AKE = str(SAMPLES / "real" / "signal_ake.txt")
 ETH_20X = str(SAMPLES / "real" / "signal_eth_20x.txt")
@@ -175,7 +178,8 @@ def test_check_reports_bitunix_and_the_settings(run):
     assert code == 0
     assert "No clashes between the settings." in output
     assert "reachable, 6 USDT pairs listed" in output          # the six recorded in the fixtures
-    assert "schema version 3" in output
+    assert "schema version 4" in output
+    assert "Control bot: cannot start yet, needs TG_BOT_TOKEN and OWNER_ID" in output
 
 
 def test_check_reports_a_setting_clash(run, tmp_path):
@@ -194,3 +198,74 @@ def test_check_fails_when_bitunix_cannot_be_reached(run, bitunix):
     code, output = run("check")
     assert code == 1
     assert "Bitunix could not be reached" in output
+
+
+def test_check_says_when_the_control_bot_has_what_it_needs(run, monkeypatch):
+    monkeypatch.setattr(cli, "load_secrets", lambda: Secrets(tg_bot_token="123456:TEST", owner_id=42))
+    code, output = run("check")
+    assert code == 0 and "Control bot: has what it needs" in output
+    assert "123456" not in output                      # names and states only, never a value
+
+
+# --------------------------------------------------------------------------
+# run
+# --------------------------------------------------------------------------
+
+class CtrlCTelegram(FakeTelegram):
+    """Lets the bot start, then presses Ctrl+C the first time it looks for new messages."""
+
+    async def make_request(self, bot, method, timeout=None):
+        if isinstance(method, GetUpdates):
+            if self.failures:
+                raise self.failures.pop(0)
+            signal.raise_signal(signal.SIGINT)     # what the keyboard's Ctrl+C sends
+            await asyncio.sleep(60)                # a long poll with no news, until the bot is stopped
+            return []
+        return await super().make_request(bot, method, timeout)
+
+
+@pytest.fixture
+def telegram(monkeypatch):
+    fake = CtrlCTelegram()
+    monkeypatch.setattr(cli, "open_telegram", lambda: fake)
+    monkeypatch.setattr(cli, "load_secrets", lambda: Secrets(tg_bot_token="123456:TEST", owner_id=42))
+    return fake
+
+
+def test_run_starts_the_bot_and_stops_cleanly_on_ctrl_c(run, telegram):
+    code, output = run("run")
+    assert code == 0
+    assert "Kestrel is running in paper mode. Press Ctrl+C to stop." in output
+    assert "Kestrel stopped." in output
+    assert telegram.texts[0].startswith("<b>Kestrel started in PAPER mode.</b>")
+    assert telegram.messages[telegram.sent[0]]["buttons"] == []
+    assert [call.chat_id for call in telegram.calls if isinstance(call, SendMessage)] == [42]   # the owner only
+
+
+def test_run_starts_even_when_bitunix_cannot_be_reached(run, telegram, bitunix):
+    bitunix.failures = [503] * 3
+    code, output = run("run")
+    assert code == 0
+    assert "Bitunix could not be reached" in output and "Starting anyway." in output
+    assert telegram.texts[0].startswith("<b>Kestrel started in PAPER mode.</b>")
+
+
+def test_run_needs_the_bot_token_and_the_owner_id(run):
+    code, output = run("run")                          # the fixture's .env is empty
+    assert code == 1
+    assert "Cannot start: Missing in .env: TG_BOT_TOKEN, OWNER_ID" in output
+
+
+def test_run_explains_a_token_that_is_not_one(run, telegram, monkeypatch):
+    monkeypatch.setattr(cli, "load_secrets", lambda: Secrets(tg_bot_token="not a token", owner_id=42))
+    code, output = run("run")
+    assert code == 1
+    assert "TG_BOT_TOKEN in .env does not look like a bot token." in output
+    assert "not a token" not in output                 # the value itself is never printed
+
+
+def test_run_explains_a_token_telegram_refuses(run, telegram):
+    telegram.failures = [TelegramUnauthorizedError(method=GetUpdates(), message="Unauthorized")]
+    code, output = run("run")                          # the very first call to Telegram is refused
+    assert code == 1 and "Telegram refused TG_BOT_TOKEN." in output
+    assert "Kestrel stopped." not in output

@@ -512,6 +512,26 @@ def parse_post(text: str | None, known_symbols: Collection[str] | None = None) -
     return ParseResult(None, "no direction (long/short/buy/sell)")
 
 
+def stated_parts(
+    text: str | None, known_symbols: Collection[str] | None = None
+) -> tuple[str | None, Direction | None]:
+    """The pair and the direction that a text states, each None when it states none.
+
+    For a manual trade that `parse_post` could not read as a signal: the bot
+    asks the owner for whichever part is missing. A pair counts only when the
+    text points to exactly one, so the bot never has to guess between two.
+    """
+    lines = clean(text or "")
+    directions = _find_directions(lines)
+    direction = _DIRECTION_WORDS[directions[0][1].group(1)] if directions else None
+
+    pairs = _pairs_named(lines)
+    if not pairs:   # no pair written in full: look for bare coin names, "ake entry cmp"
+        words = (word for line in lines for word in _WORD.findall(line))
+        pairs = {pair for word in words if (pair := _bare_coin(word, known_symbols))}
+    return (pairs.pop() if len(pairs) == 1 else None), direction
+
+
 def normalize_pair(text: str) -> str | None:
     """'Ake/usdt', 'AKE-USDT', 'ake usdt', '$AKE' or just 'ake' -> 'AKEUSDT'."""
     lines = [line for line in clean(text) if line]

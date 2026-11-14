@@ -1,7 +1,9 @@
 """Entry point. Run with:  python -m kestrel <command>
 
-Commands so far (Milestones 1 and 2):
+Commands so far (Milestones 1 to 3):
 
+    run            Start the bot: the control bot in Telegram and the paper
+                   broker. Runs until Ctrl+C.
     check          Show what is set up: .env values, database, settings,
                    and whether Bitunix can be reached.
     parse [FILE]   Read a post from FILE (or from pasted text) and show what
@@ -9,7 +11,7 @@ Commands so far (Milestones 1 and 2):
     plan [FILE]    Read a post and show the trade the bot would plan for it,
                    at live Bitunix prices. Places nothing.
 
-Later milestones add the command that starts the bot itself.
+`run` does not read the signal channel yet. That is the listener, Milestone 4.
 """
 
 from __future__ import annotations
@@ -24,11 +26,15 @@ from logging.handlers import RotatingFileHandler
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
+from aiogram.exceptions import AiogramError, TelegramUnauthorizedError
+from aiogram.utils.token import TokenValidationError
+
 from . import config
+from .bot import ControlBot
 from .brokers.paper import PaperBroker
 from .config import ConfigError, load_secrets, setting_text
 from .market import Market, MarketError
-from .models import Edits, EntryKind, Severity, Signal, plain
+from .models import Edits, EntryKind, Severity, Signal, plain, usdt
 from .parser import parse_post
 from .risk import Assessment, assess, check_settings, load_account
 from .store import Store
@@ -48,9 +54,17 @@ def setup_logging(log_dir: Path = config.LOG_DIR) -> None:
     logging.getLogger("httpx").setLevel(logging.WARNING)   # it logs every request at INFO
 
 
+log = logging.getLogger(__name__)
+
+
 def open_market() -> Market:
     """The connection to Bitunix's public data. Tests swap this for a fake."""
     return Market()
+
+
+def open_telegram():
+    """How the control bot reaches Telegram. None means the real Telegram; tests swap in a fake."""
+    return None
 
 
 def read_post(file: str | None) -> str:
@@ -118,10 +132,6 @@ def run_parse(file: str | None) -> int:
 # plan
 # --------------------------------------------------------------------------
 
-def _usdt(value: Decimal) -> str:
-    return plain(value.quantize(Decimal("0.01"))) + " USDT"
-
-
 def describe_plan(result: Assessment, base: str) -> str:
     """A trade plan as plain text: each value, where it came from, and what stands in its way."""
     plan = result.plan
@@ -144,14 +154,14 @@ def describe_plan(result: Assessment, base: str) -> str:
     rows = [
         ("Entry", entry, source("entry")),
         ("Leverage", f"{plan.leverage}x", source("leverage")),
-        ("Amount", _usdt(plan.amount), source("amount")),
+        ("Amount", usdt(plan.amount), source("amount")),
         ("TP", plain(plan.take_profit), source("tp")),
         ("SL", plain(plan.stop_loss), source("sl")),
         ("Quantity", f"{plain(plan.quantity)} {base}", ""),
-        ("Position", f"{_usdt(plan.notional)}, using {_usdt(plan.margin)} of margin", ""),
+        ("Position", f"{usdt(plan.notional)}, using {usdt(plan.margin)} of margin", ""),
         ("Liquidation", f"about {plain(plan.liquidation_price)}", ""),
-        ("Loss at SL", _usdt(plan.loss_at_sl), ""),
-        ("Gain at TP", _usdt(plan.gain_at_tp), ""),
+        ("Loss at SL", usdt(plan.loss_at_sl), ""),
+        ("Gain at TP", usdt(plan.gain_at_tp), ""),
     ]
     moved = None if result.moved_pct is None else result.moved_pct.quantize(Decimal("0.01"))
     if moved:
@@ -254,6 +264,54 @@ async def run_plan(args: argparse.Namespace) -> int:
 
 
 # --------------------------------------------------------------------------
+# run
+# --------------------------------------------------------------------------
+
+async def run_bot() -> int:
+    """Start the control bot and the paper broker, and serve until stopped."""
+    try:
+        secrets = load_secrets()
+        secrets.require("tg_bot_token", "owner_id")
+    except ConfigError as error:
+        print(f"Cannot start: {error}")
+        print('README.md, "Setting up the control bot", shows where these values come from.')
+        return 1
+
+    async with await Store.open(config.DB_FILE) as store:
+        market = open_market()
+        broker = PaperBroker(store, market)
+        try:
+            try:
+                await market.start()
+            except MarketError as error:
+                # Not a reason to stay down: the bot can still answer, and it
+                # asks Bitunix again each time it draws a card.
+                log.warning("Starting without Bitunix: %s", error)
+                print(unreachable(error))
+                print("Starting anyway. The bot keeps trying.")
+            control = ControlBot(
+                token=secrets.tg_bot_token, owner_id=secrets.owner_id,
+                store=store, market=market, broker=broker, session=open_telegram(),
+            )
+            broker.start()
+            print("Kestrel is running in paper mode. Press Ctrl+C to stop.")
+            await control.run()
+            return 0
+        except TokenValidationError:
+            print("TG_BOT_TOKEN in .env does not look like a bot token. Copy it again from @BotFather.")
+            return 1
+        except TelegramUnauthorizedError:
+            print("Telegram refused TG_BOT_TOKEN. Copy it again from @BotFather into .env.")
+            return 1
+        except AiogramError as error:
+            print(f"Telegram could not be reached: {error}")
+            return 1
+        finally:
+            await broker.stop()
+            await market.close()
+
+
+# --------------------------------------------------------------------------
 # check
 # --------------------------------------------------------------------------
 
@@ -270,6 +328,9 @@ async def run_check() -> int:
     for name, is_set in secrets.status().items():   # names only, never the values
         print(f"  {name:<20} {'set' if is_set else 'empty'}")
     print(f"  {'LIVE_ENABLED':<20} {setting_text(secrets.live_enabled)}")
+    needed = secrets.missing("tg_bot_token", "owner_id")
+    print("  Control bot: " + (f"cannot start yet, needs {' and '.join(needed)}" if needed
+                               else "has what it needs (python -m kestrel run)"))
 
     async with await Store.open(config.DB_FILE) as store:
         version = await store.schema_version()
@@ -309,6 +370,7 @@ def main(argv: list[str] | None = None) -> int:
 
     cli = argparse.ArgumentParser(prog="kestrel", description="Telegram signal bot for Bitunix futures.")
     commands = cli.add_subparsers(dest="command", required=True)
+    commands.add_parser("run", help="start the bot (control bot and paper broker)")
     commands.add_parser("check", help="show what is set up")
     parse = commands.add_parser("parse", help="test the signal parser on a post")
     parse.add_argument("file", nargs="?", help="text file holding one post (default: paste it)")
@@ -332,4 +394,12 @@ def main(argv: list[str] | None = None) -> int:
         return asyncio.run(run_plan(args))
 
     setup_logging()
+    if args.command == "run":
+        try:
+            code = asyncio.run(run_bot())
+        except KeyboardInterrupt:   # Ctrl+C on Windows. Everything was closed on the way out.
+            code = 0
+        if code == 0:
+            print("Kestrel stopped.")
+        return code
     return asyncio.run(run_check())

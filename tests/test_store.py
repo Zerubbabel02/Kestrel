@@ -9,7 +9,10 @@ import pytest
 
 from kestrel.models import (
     Book,
+    Card,
+    CardStatus,
     Direction,
+    Edits,
     EntryKind,
     ExitReason,
     Signal,
@@ -327,6 +330,105 @@ async def test_a_version_2_database_gets_the_trades_table(tmp_path):
         assert (await store.get_signal(1)).signal == Signal("AKEUSDT", Direction.LONG)   # nothing lost
         saved = await store.add_trade(a_trade(signal_id=1))
         assert (await store.get_trade(saved.id)).signal_id == 1
+
+
+async def test_all_trades_and_all_signals_are_listed_for_the_export(tmp_path):
+    async with await Store.open(tmp_path / "t.db") as store:
+        await store.add_signal(FULL_SIGNAL, source="manual", raw_text="mine", posted_at=POSTED)
+        await store.add_signal(FULL_SIGNAL, source="channel", raw_text="theirs", posted_at=POSTED,
+                               channel_id=-100123, message_id=7)
+        await store.add_trade(closed(a_trade(), "1"))
+        await store.add_trade(a_trade(book=Book.BASELINE))
+        await store.add_trade(a_trade(status=TradeStatus.CANCELLED))
+
+        assert [record.raw_text for record in await store.all_signals()] == ["mine", "theirs"]
+        assert [trade.id for trade in await store.all_trades()] == [1, 2, 3]   # every book, every status
+        assert await store.count_signals("channel") == 1
+        assert await store.count_signals("manual") == 1
+        assert await store.count_signals() == 2
+
+
+# --------------------------------------------------------------------------
+# Cards
+# --------------------------------------------------------------------------
+
+async def a_card(store, **changes) -> Card:
+    """A waiting card for a new manual signal, saved."""
+    signal_id = await store.add_signal(FULL_SIGNAL, source="manual", raw_text="x", posted_at=POSTED)
+    values = dict(id=0, signal_id=signal_id, status=CardStatus.WAITING,
+                  created_at=POSTED, expires_at=POSTED + timedelta(minutes=30))
+    values.update(changes)
+    return await store.add_card(Card(**values))
+
+
+async def test_card_round_trip_keeps_every_value(tmp_path):
+    path = tmp_path / "t.db"
+    async with await Store.open(path) as store:
+        card = await a_card(store, reference=D("0.00263"))
+        assert card.id == 1
+        assert await store.get_card(1) == card
+        assert await store.get_card(99) is None
+        assert card.edits == Edits() and card.message_id is None
+
+        trade = await store.add_trade(a_trade(signal_id=card.signal_id))
+        done = replace(
+            card, status=CardStatus.EXECUTED, text="<b>PAPER</b>\nthe card",
+            edits=Edits(amount=D("12.50"), leverage=3, entry=D("0.0026"),
+                        take_profit=D("0.003"), stop_loss=D("0.0024")),
+            chat_id=42, message_id=1001, sent_at=POSTED + timedelta(seconds=1),
+            approved_at=POSTED + timedelta(seconds=20), closed_at=POSTED + timedelta(seconds=21),
+            trade_id=trade.id,
+        )
+        await store.save_card(done)
+    async with await Store.open(path) as store:   # and it is still all there after a restart
+        assert await store.get_card(1) == done
+
+
+async def test_an_edit_back_to_market_is_kept_apart_from_no_edit(tmp_path):
+    async with await Store.open(tmp_path / "t.db") as store:
+        card = await a_card(store, edits=Edits(entry=EntryKind.MARKET))
+        saved = await store.get_card(card.id)
+        assert saved.edits.entry is EntryKind.MARKET   # "the owner chose market", not "left alone"
+        assert saved.edits == Edits(entry=EntryKind.MARKET)
+
+
+async def test_waiting_cards_are_the_ones_not_yet_answered(tmp_path):
+    async with await Store.open(tmp_path / "t.db") as store:
+        first = await a_card(store)
+        rejected = await a_card(store)
+        await store.save_card(replace(rejected, status=CardStatus.REJECTED, closed_at=POSTED))
+        expired = await a_card(store)
+        await store.save_card(replace(expired, status=CardStatus.EXPIRED, closed_at=POSTED))
+        last = await a_card(store)
+        assert [card.id for card in await store.waiting_cards()] == [first.id, last.id]
+
+
+async def test_a_card_needs_a_real_signal_and_a_known_status(tmp_path):
+    async with await Store.open(tmp_path / "t.db") as store:
+        card = await a_card(store)
+        with pytest.raises(sqlite3.IntegrityError):
+            await store.add_card(replace(card, id=0, signal_id=999))
+        with pytest.raises(sqlite3.IntegrityError):
+            await store._db.execute("UPDATE cards SET status = 'maybe' WHERE id = ?", (card.id,))
+
+
+async def test_a_version_3_database_gets_the_cards_table(tmp_path):
+    path = tmp_path / "old.db"
+    old = sqlite3.connect(path)   # the database as Milestone 2 left it
+    old.executescript("".join(MIGRATIONS[:3]) + "PRAGMA user_version = 3;")
+    old.execute(
+        "INSERT INTO signals (source, posted_at, detected_at, raw_text, pair, direction) "
+        "VALUES ('manual', '2026-11-14T09:30:00+00:00', '2026-11-14T09:30:01+00:00', 'x', 'AKEUSDT', 'LONG')"
+    )
+    old.commit()
+    old.close()
+
+    async with await Store.open(path) as store:
+        assert await store.schema_version() == len(MIGRATIONS) == 4
+        assert (await store.get_signal(1)).signal == Signal("AKEUSDT", Direction.LONG)   # nothing lost
+        card = await store.add_card(Card(id=0, signal_id=1, status=CardStatus.WAITING,
+                                         created_at=POSTED, expires_at=POSTED + timedelta(minutes=30)))
+        assert await store.waiting_cards() == [card]
 
 
 # --------------------------------------------------------------------------

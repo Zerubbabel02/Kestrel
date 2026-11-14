@@ -489,6 +489,29 @@ def check_guards(
     return found
 
 
+def check_edits(plan: TradePlan, edits: Edits) -> list[Finding]:
+    """Refuse a plan that does not use a stop loss or take profit the owner typed.
+
+    `build_plan` swaps a stop loss or take profit it cannot use for the
+    default one. For a value from the post that is right. For a value the
+    owner typed it is not: the trade would open with a number the owner never
+    chose. So the plan is refused until the owner types another one.
+
+    A typed value stops being usable when the price moves through it while
+    the card waits, or when a later edit (more leverage) pulls the liquidation
+    price inside it.
+    """
+    found = []
+    typed = (("sl", "stop loss", "SL", edits.stop_loss), ("tp", "take profit", "TP", edits.take_profit))
+    for field, name, button, value in typed:
+        if value is not None and plan.sources[field] is not Source.EDITED:
+            reason = next((change.reason for change in plan.changes if change.field == field), "it does not fit")
+            found.append(Finding(
+                f"{field}_edit_unused", Severity.REFUSE,
+                f"Your {name} ({plain(value)}) cannot be used: {reason}. Tap {button} to send another."))
+    return found
+
+
 def blocking(findings: Sequence[Finding], *, auto: bool = False, confirmed: bool = False) -> list[Finding]:
     """The findings that stop the trade right now.
 
@@ -510,7 +533,7 @@ class Assessment:
     """A signal looked at right now: its plan, and everything that speaks for or against it."""
 
     plan: TradePlan | None             # None when Bitunix does not list the pair
-    findings: tuple[Finding, ...]      # the plan's own findings, then the guards'
+    findings: tuple[Finding, ...]      # the plan's own findings, then the guards', then `check_edits`
     price: Decimal | None = None       # the market price it was worked out at
     moved_pct: Decimal | None = None   # how far the price has run since the post, in the trade's direction
 
@@ -550,6 +573,7 @@ async def assess(
     plan = build_plan(signal, settings, rules, tiers, price,
                       edits=edits, reference=reference, manual=manual, night=night)
     guards = check_guards(plan, settings, account, price, reference=reference, auto=auto)
+    guards += check_edits(plan, edits)
     if plan.entry_kind is EntryKind.PRICE:
         reference = plan.entry_price
     moved = moved_pct(plan.direction, reference, price) if reference else None

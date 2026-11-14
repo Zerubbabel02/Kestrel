@@ -25,6 +25,7 @@ from kestrel.risk import (
     assess,
     blocking,
     build_plan,
+    check_edits,
     check_guards,
     check_settings,
     distance_to_pct,
@@ -593,6 +594,31 @@ def test_what_blocks_a_trade():
     assert blocking([]) == []
 
 
+def test_a_typed_stop_loss_or_take_profit_that_is_not_used_refuses_the_plan():
+    usable = Edits(stop_loss=D("0.97"), take_profit=D("1.2"))
+    assert check_edits(plan(signal(leverage=5), edits=usable), usable) == []
+    # A value from the post that was replaced is not the owner's, so it refuses nothing.
+    assert check_edits(plan(signal(leverage=5, stop_loss=D("0.5"))), Edits()) == []
+
+    passed = Edits(stop_loss=D("0.97"))           # typed at 1.00; the price has since fallen through it
+    found = check_edits(plan(signal(leverage=5), price="0.96", edits=passed), passed)
+    assert codes(found, Severity.REFUSE) == ["sl_edit_unused"]
+    assert found[0].message == ("Your stop loss (0.97) cannot be used: it is on the wrong side of the "
+                                "entry. Tap SL to send another.")
+
+    reached = Edits(take_profit=D("1.05"))        # typed at 1.00; the price has since gone past it
+    found = check_edits(plan(signal(leverage=5), price="1.06", edits=reached), reached)
+    assert codes(found, Severity.REFUSE) == ["tp_edit_unused"] and "Tap TP to send another." in found[0].message
+
+
+def test_more_leverage_can_make_a_typed_stop_loss_unusable():
+    wide = Edits(stop_loss=D("0.82"), leverage=3)                        # 18% away: fine at 3x
+    assert check_edits(plan(edits=wide), wide) == []
+    more = replace(wide, leverage=5)                                     # at 5x a stop may be 16.9% away at most
+    found = check_edits(plan(edits=more), more)
+    assert codes(found) == ["sl_edit_unused"] and "safety buffer" in found[0].message
+
+
 # --------------------------------------------------------------------------
 # assess: the whole thing against (fake) Bitunix
 # --------------------------------------------------------------------------
@@ -625,6 +651,16 @@ async def test_assess_of_an_unlisted_pair_has_no_plan(bitunix):
         assert result.plan is None
         assert codes(result.blocking()) == ["not_tradable"]
         assert "not listed" in result.findings[0].message
+
+
+async def test_assess_refuses_a_plan_that_dropped_the_owners_stop_loss(bitunix):
+    async with Market(bitunix.client()) as market:
+        bitunix.prices["ETHUSDT"] = "1975"        # below the 1980 the owner typed for this long
+        eth = Signal("ETHUSDT", LONG, leverage=5)
+        result = await assess(eth, settings=settings_with(), market=market, account=RICH,
+                              edits=Edits(stop_loss=D("1980")))
+        assert result.plan.sources["sl"] is Source.DEFAULT
+        assert codes(result.blocking(confirmed=True)) == ["sl_edit_unused"]   # no second tap gets past it
 
 
 async def test_assess_can_be_asked_what_if(bitunix):
