@@ -1,5 +1,6 @@
-# Milestone 1. Later milestones add telethon, aiogram and httpx when they are first used.
+# Milestones 1 and 2. Later milestones add telethon and aiogram when they are first used.
 aiosqlite>=0.22,<1
 python-dotenv>=1.2,<2
+httpx>=0.28,<1        # the HTTP client for Bitunix's public market data
 tzdata>=2026.1        # timezone data; Windows does not ship its own
 pytest>=9,<10

@@ -329,6 +329,16 @@ PAPER_TAKER_FEE=0.0006
 SL_FAIL_ACTION=close
 ```
 
+Added while building Milestone 2. The brief asked for these things without naming a setting. The numbers are placeholders too:
+
+```
+DEFAULT_LEVERAGE=5      # leverage used when a signal states none (section 3: leverage "gets a fallback")
+LIQ_BUFFER_PCT=10       # the safety buffer of section 6: a stop loss must stop this far short of
+                        # liquidation, in percent of the distance from entry to liquidation
+PAPER_BALANCE_USDT=100  # starting balance of the paper account, for the balance check
+PAPER_POLL_SEC=3        # seconds between price checks on open paper trades
+```
+
 ---
 
 ## 13. Security rules

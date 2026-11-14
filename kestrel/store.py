@@ -1,12 +1,13 @@
-"""SQLite storage: settings, signals, bookkeeping and the event log.
+"""SQLite storage: settings, signals, trades, bookkeeping and the event log.
 
 One `Store` is opened at startup and shared by the whole program.
 
 Times are stored as UTC text (ISO 8601). Prices are stored as text too, so a
 `Decimal` comes back exactly as it went in.
 
-The `plans` and `trades` tables arrive with Milestone 2, together with the
-risk engine and the paper broker that fill them.
+The `trades` table holds every order a broker took, paper or live, with the
+plan it was opened from. A table for cards that are still waiting for an
+answer arrives with the control bot in Milestone 3.
 
 The two `..._inferred` columns of `signals` come back as `Signal.is_inferred`.
 A signal with that flag must wait for Approve and never auto-execute
@@ -17,6 +18,7 @@ from __future__ import annotations
 
 import json
 import logging
+from dataclasses import replace
 from datetime import datetime, timezone
 from decimal import Decimal
 from pathlib import Path
@@ -25,7 +27,16 @@ from typing import Any
 import aiosqlite
 
 from .config import SETTINGS, default_settings, parse_setting, setting_text
-from .models import Direction, EntryKind, Signal, SignalRecord
+from .models import (
+    Book,
+    Direction,
+    EntryKind,
+    ExitReason,
+    Signal,
+    SignalRecord,
+    Trade,
+    TradeStatus,
+)
 
 log = logging.getLogger(__name__)
 
@@ -85,6 +96,44 @@ MIGRATIONS = [
     """
     ALTER TABLE signals ADD COLUMN direction_inferred INTEGER NOT NULL DEFAULT 0;
     ALTER TABLE signals ADD COLUMN pair_inferred INTEGER NOT NULL DEFAULT 0;
+    """,
+    # Version 3: every order a broker took. One row follows a trade through
+    # its whole life: pending (a limit order waiting), open, then closed or
+    # cancelled. `book` keeps the owner's trades apart from the baseline
+    # ledger, which paper-trades every signal to measure the provider.
+    """
+    CREATE TABLE trades (
+        id                INTEGER PRIMARY KEY,
+        signal_id         INTEGER REFERENCES signals (id),
+        book              TEXT NOT NULL CHECK (book IN ('owner', 'baseline')),
+        mode              TEXT NOT NULL CHECK (mode IN ('paper', 'live')),
+        status            TEXT NOT NULL CHECK (status IN ('pending', 'open', 'closed', 'cancelled')),
+        pair              TEXT NOT NULL,
+        direction         TEXT NOT NULL,
+        leverage          INTEGER NOT NULL,
+        quantity          TEXT NOT NULL,
+        entry_kind        TEXT NOT NULL,
+        limit_price       TEXT,
+        take_profit       TEXT NOT NULL,
+        stop_loss         TEXT NOT NULL,
+        mmr               TEXT NOT NULL,
+        margin            TEXT NOT NULL,
+        created_at        TEXT NOT NULL,
+        checked_at        TEXT NOT NULL,
+        expires_at        TEXT,
+        opened_at         TEXT,
+        fill_price        TEXT,
+        entry_fee         TEXT,
+        liquidation_price TEXT,
+        closed_at         TEXT,
+        exit_price        TEXT,
+        exit_fee          TEXT,
+        exit_reason       TEXT,
+        pnl               TEXT,
+        plan              TEXT NOT NULL DEFAULT '{}'
+    );
+
+    CREATE INDEX trades_by_status ON trades (status);
     """,
 ]
 
@@ -150,6 +199,79 @@ def _signal_record(row: aiosqlite.Row) -> SignalRecord:
         is_late=bool(row["is_late"]),
         raw_text=row["raw_text"],
         signal=signal,
+    )
+
+
+def _opt_time_text(moment: datetime | None) -> str | None:
+    return None if moment is None else _time_text(moment)
+
+
+def _opt_time(text: str | None) -> datetime | None:
+    return None if text is None else datetime.fromisoformat(text)
+
+
+def _trade_columns(trade: Trade) -> dict[str, Any]:
+    return {
+        "signal_id": trade.signal_id,
+        "book": trade.book.value,
+        "mode": trade.mode,
+        "status": trade.status.value,
+        "pair": trade.pair,
+        "direction": trade.direction.value,
+        "leverage": trade.leverage,
+        "quantity": _price_text(trade.quantity),
+        "entry_kind": trade.entry_kind.value,
+        "limit_price": _price_text(trade.limit_price),
+        "take_profit": _price_text(trade.take_profit),
+        "stop_loss": _price_text(trade.stop_loss),
+        "mmr": _price_text(trade.mmr),
+        "margin": _price_text(trade.margin),
+        "created_at": _time_text(trade.created_at),
+        "checked_at": _time_text(trade.checked_at),
+        "expires_at": _opt_time_text(trade.expires_at),
+        "opened_at": _opt_time_text(trade.opened_at),
+        "fill_price": _price_text(trade.fill_price),
+        "entry_fee": _price_text(trade.entry_fee),
+        "liquidation_price": _price_text(trade.liquidation_price),
+        "closed_at": _opt_time_text(trade.closed_at),
+        "exit_price": _price_text(trade.exit_price),
+        "exit_fee": _price_text(trade.exit_fee),
+        "exit_reason": trade.exit_reason.value if trade.exit_reason else None,
+        "pnl": _price_text(trade.pnl),
+        "plan": json.dumps(trade.plan, default=str),
+    }
+
+
+def _trade(row: aiosqlite.Row) -> Trade:
+    return Trade(
+        id=row["id"],
+        signal_id=row["signal_id"],
+        book=Book(row["book"]),
+        mode=row["mode"],
+        status=TradeStatus(row["status"]),
+        pair=row["pair"],
+        direction=Direction(row["direction"]),
+        leverage=row["leverage"],
+        quantity=Decimal(row["quantity"]),
+        entry_kind=EntryKind(row["entry_kind"]),
+        limit_price=_price(row["limit_price"]),
+        take_profit=Decimal(row["take_profit"]),
+        stop_loss=Decimal(row["stop_loss"]),
+        mmr=Decimal(row["mmr"]),
+        margin=Decimal(row["margin"]),
+        created_at=datetime.fromisoformat(row["created_at"]),
+        checked_at=datetime.fromisoformat(row["checked_at"]),
+        expires_at=_opt_time(row["expires_at"]),
+        opened_at=_opt_time(row["opened_at"]),
+        fill_price=_price(row["fill_price"]),
+        entry_fee=_price(row["entry_fee"]),
+        liquidation_price=_price(row["liquidation_price"]),
+        closed_at=_opt_time(row["closed_at"]),
+        exit_price=_price(row["exit_price"]),
+        exit_fee=_price(row["exit_fee"]),
+        exit_reason=ExitReason(row["exit_reason"]) if row["exit_reason"] else None,
+        pnl=_price(row["pnl"]),
+        plan=json.loads(row["plan"]),
     )
 
 
@@ -258,6 +380,13 @@ class Store:
         if message_id > await self.last_message_id(channel_id):
             await self.set_state(f"last_message_id:{channel_id}", str(message_id))
 
+    async def is_paused(self) -> bool:
+        """True after /pause: nothing may execute until /resume."""
+        return await self.get_state("paused", "0") == "1"
+
+    async def set_paused(self, paused: bool) -> None:
+        await self.set_state("paused", "1" if paused else "0")
+
     # ----------------------------------------------------------------------
     # Signals
     # ----------------------------------------------------------------------
@@ -326,6 +455,68 @@ class Store:
     async def count_signals(self) -> int:
         async with self._db.execute("SELECT COUNT(*) FROM signals") as cursor:
             return (await cursor.fetchone())[0]
+
+    # ----------------------------------------------------------------------
+    # Trades
+    # ----------------------------------------------------------------------
+
+    async def add_trade(self, trade: Trade) -> Trade:
+        """Save a new trade and return it with its ID filled in."""
+        columns = _trade_columns(trade)
+        names = ", ".join(columns)
+        marks = ", ".join("?" for _ in columns)
+        cursor = await self._db.execute(
+            f"INSERT INTO trades ({names}) VALUES ({marks})", tuple(columns.values())
+        )
+        await self._db.commit()
+        return replace(trade, id=cursor.lastrowid)
+
+    async def save_trade(self, trade: Trade) -> None:
+        """Write a trade's current values over its saved row."""
+        columns = _trade_columns(trade)
+        assignments = ", ".join(f"{name} = ?" for name in columns)
+        await self._db.execute(
+            f"UPDATE trades SET {assignments} WHERE id = ?", (*columns.values(), trade.id)
+        )
+        await self._db.commit()
+
+    async def get_trade(self, trade_id: int) -> Trade | None:
+        async with self._db.execute("SELECT * FROM trades WHERE id = ?", (trade_id,)) as cursor:
+            row = await cursor.fetchone()
+        return _trade(row) if row else None
+
+    async def active_trades(self, *, mode: str | None = None, book: Book | None = None) -> list[Trade]:
+        """Trades that are still running: open positions and limit orders waiting to fill."""
+        query = "SELECT * FROM trades WHERE status IN ('pending', 'open')"
+        values: list[Any] = []
+        if mode is not None:
+            query += " AND mode = ?"
+            values.append(mode)
+        if book is not None:
+            query += " AND book = ?"
+            values.append(book.value)
+        async with self._db.execute(query + " ORDER BY id", values) as cursor:
+            return [_trade(row) for row in await cursor.fetchall()]
+
+    async def closed_trades(self, book: Book, *, mode: str | None = None,
+                            since: datetime | None = None) -> list[Trade]:
+        """Finished trades of one book, oldest first. `since` keeps those closed at or after that time."""
+        query = "SELECT * FROM trades WHERE status = 'closed' AND book = ?"
+        values: list[Any] = [book.value]
+        if mode is not None:
+            query += " AND mode = ?"
+            values.append(mode)
+        if since is not None:
+            query += " AND closed_at >= ?"   # same text format on both sides, so text order is time order
+            values.append(_time_text(since))
+        async with self._db.execute(query + " ORDER BY closed_at, id", values) as cursor:
+            return [_trade(row) for row in await cursor.fetchall()]
+
+    async def realised_pnl(self, book: Book, *, mode: str | None = None,
+                           since: datetime | None = None) -> Decimal:
+        """Profit minus loss on finished trades, after fees. Negative means a net loss."""
+        trades = await self.closed_trades(book, mode=mode, since=since)
+        return sum((trade.pnl for trade in trades if trade.pnl is not None), Decimal(0))
 
     # ----------------------------------------------------------------------
     # Event log

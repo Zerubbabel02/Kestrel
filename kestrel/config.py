@@ -186,12 +186,16 @@ class Setting:
 
 
 # All numbers here are the brief's placeholders, for the owner to confirm.
+# Milestone 2 added four the brief did not name: DEFAULT_LEVERAGE,
+# LIQ_BUFFER_PCT, PAPER_BALANCE_USDT and PAPER_POLL_SEC. Their numbers are
+# placeholders too.
 SETTINGS: dict[str, Setting] = {
     "MODE": Setting("paper", _choice("paper", "live"),
                     "paper or live. Changed with /paper and /live confirm.", locked=True),
     "DEFAULT_AMOUNT_USDT": Setting("5", _decimal(above="0"), "Margin per trade, in USDT."),
     "NIGHT_AMOUNT_USDT": Setting("5", _decimal(above="0"), "Margin per night auto trade, in USDT."),
     "MAX_LEVERAGE": Setting("5", _integer(1, 200), "Higher signal leverage is cut to this."),
+    "DEFAULT_LEVERAGE": Setting("5", _integer(1, 200), "Leverage used when a signal states none."),
     "DEFAULT_SL_PCT": Setting("20", _decimal(above="0", below="100"),
                               "Stop loss used when the signal has no usable one, in percent."),
     "DEFAULT_TP_PCT": Setting("40", _decimal(above="0"),
@@ -200,6 +204,9 @@ SETTINGS: dict[str, Setting] = {
                           "A signal TP further away than this is replaced. 0 turns the rule off."),
     "PCT_BASIS": Setting("margin", _choice("margin", "price"),
                          "margin: percentages are of the trade amount. price: of the price."),
+    "LIQ_BUFFER_PCT": Setting("10", _decimal(minimum="0", below="100"),
+                              "A stop loss must stop this far short of liquidation, "
+                              "in percent of the distance from entry to liquidation."),
     "SLIPPAGE_LIMIT_PCT": Setting("2", _decimal(minimum="0"),
                                   "How far the price may have run before a trade is held back."),
     "MAX_OPEN_POSITIONS": Setting("3", _integer(1), "No new trades above this many open positions."),
@@ -217,6 +224,10 @@ SETTINGS: dict[str, Setting] = {
     "TP_PICK": Setting("first", _choice("first", "last"), "Which TP to use when a signal has several."),
     "PAPER_TAKER_FEE": Setting("0.0006", _decimal(minimum="0", below="0.01"),
                                "Fee rate charged on paper entries and exits."),
+    "PAPER_BALANCE_USDT": Setting("100", _decimal(above="0"),
+                                  "Starting balance of the paper account, in USDT."),
+    "PAPER_POLL_SEC": Setting("3", _integer(1, 60),
+                              "Seconds between price checks on open paper trades."),
     "SL_FAIL_ACTION": Setting("close", _choice("close"),
                               "What to do when a live stop loss cannot be placed."),
 }

@@ -1,10 +1,13 @@
 """Entry point. Run with:  python -m kestrel <command>
 
-Commands so far (Milestone 1):
+Commands so far (Milestones 1 and 2):
 
-    check          Show what is set up: .env values, database, settings.
+    check          Show what is set up: .env values, database, settings,
+                   and whether Bitunix can be reached.
     parse [FILE]   Read a post from FILE (or from pasted text) and show what
                    the parser makes of it.
+    plan [FILE]    Read a post and show the trade the bot would plan for it,
+                   at live Bitunix prices. Places nothing.
 
 Later milestones add the command that starts the bot itself.
 """
@@ -15,13 +18,19 @@ import argparse
 import asyncio
 import logging
 import sys
+from datetime import datetime
+from decimal import Decimal, InvalidOperation
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 from . import config
+from .brokers.paper import PaperBroker
 from .config import ConfigError, load_secrets, setting_text
-from .models import EntryKind, Signal, plain
+from .market import Market, MarketError
+from .models import Edits, EntryKind, Severity, Signal, plain
 from .parser import parse_post
+from .risk import Assessment, assess, check_settings, load_account
 from .store import Store
 
 
@@ -36,7 +45,34 @@ def setup_logging(log_dir: Path = config.LOG_DIR) -> None:
     for handler in (to_file, to_console):
         handler.setFormatter(line)
     logging.basicConfig(level=logging.INFO, handlers=[to_file, to_console], force=True)
+    logging.getLogger("httpx").setLevel(logging.WARNING)   # it logs every request at INFO
 
+
+def open_market() -> Market:
+    """The connection to Bitunix's public data. Tests swap this for a fake."""
+    return Market()
+
+
+def read_post(file: str | None) -> str:
+    if file:
+        return Path(file).read_text(encoding="utf-8-sig")
+    if sys.stdin.isatty():   # typed by hand, not piped in from another command
+        print("Paste the post, then press Ctrl+Z and Enter (Ctrl+D on Linux):")
+    return sys.stdin.read()
+
+
+def unreachable(error: MarketError) -> str:
+    """What to tell the owner when Bitunix does not answer."""
+    text = f"Bitunix could not be reached: {error}"
+    if "getaddrinfo" in str(error) or "Name or service not known" in str(error):
+        text += ("\n  The name fapi.bitunix.com could not be looked up. That is a DNS problem on this "
+                 "network, not a fault in the bot.\n  See \"If Bitunix cannot be reached\" in README.md.")
+    return text
+
+
+# --------------------------------------------------------------------------
+# parse
+# --------------------------------------------------------------------------
 
 def describe(signal: Signal) -> str:
     """A parsed signal as a few lines of plain text."""
@@ -69,14 +105,7 @@ def describe(signal: Signal) -> str:
 
 
 def run_parse(file: str | None) -> int:
-    if file:
-        text = Path(file).read_text(encoding="utf-8-sig")
-    else:
-        if sys.stdin.isatty():   # typed by hand, not piped in from another command
-            print("Paste the post, then press Ctrl+Z and Enter (Ctrl+D on Linux):")
-        text = sys.stdin.read()
-
-    result = parse_post(text)
+    result = parse_post(read_post(file))
     if result.signal:
         print("Signal found")
         print(describe(result.signal))
@@ -84,6 +113,149 @@ def run_parse(file: str | None) -> int:
         print(f"Not a signal: {result.reason}")
     return 0
 
+
+# --------------------------------------------------------------------------
+# plan
+# --------------------------------------------------------------------------
+
+def _usdt(value: Decimal) -> str:
+    return plain(value.quantize(Decimal("0.01"))) + " USDT"
+
+
+def describe_plan(result: Assessment, base: str) -> str:
+    """A trade plan as plain text: each value, where it came from, and what stands in its way."""
+    plan = result.plan
+    if plan is None:
+        return "\n".join(f"  {finding.message}" for finding in result.findings)
+
+    was = {change.field: change for change in plan.changes}
+
+    def source(field: str) -> str:
+        text = plan.sources[field].value
+        if field in was:
+            original = plain(Decimal(was[field].original)) + ("x" if field == "leverage" else "")
+            text += f"   was {original}: {was[field].reason}"
+        return text
+
+    if plan.entry_kind is EntryKind.MARKET:
+        entry = f"market, about {plain(plan.entry_price)}"
+    else:
+        entry = f"limit order at {plain(plan.entry_price)}"
+    rows = [
+        ("Entry", entry, source("entry")),
+        ("Leverage", f"{plan.leverage}x", source("leverage")),
+        ("Amount", _usdt(plan.amount), source("amount")),
+        ("TP", plain(plan.take_profit), source("tp")),
+        ("SL", plain(plan.stop_loss), source("sl")),
+        ("Quantity", f"{plain(plan.quantity)} {base}", ""),
+        ("Position", f"{_usdt(plan.notional)}, using {_usdt(plan.margin)} of margin", ""),
+        ("Liquidation", f"about {plain(plan.liquidation_price)}", ""),
+        ("Loss at SL", _usdt(plan.loss_at_sl), ""),
+        ("Gain at TP", _usdt(plan.gain_at_tp), ""),
+    ]
+    moved = None if result.moved_pct is None else result.moved_pct.quantize(Decimal("0.01"))
+    if moved:
+        how = "in the trade's direction" if moved > 0 else "against the trade"
+        since = "from the entry price" if plan.entry_kind is EntryKind.PRICE else "since the post"
+        rows.append(("Price moved", f"{plain(abs(moved))}% {how} {since}", ""))
+    width = max(len(value) for _, value, _ in rows)
+    lines = [f"  {name:<12} {value:<{width}}   {note}".rstrip() for name, value, note in rows]
+
+    groups = [
+        (Severity.REFUSE, "Cannot be placed:"),
+        (Severity.CONFIRM, "Needs a second tap on Approve (auto mode would skip it):"),
+        (Severity.NOTE, "Notes:"),
+    ]
+    for severity, heading in groups:
+        found = [finding.message for finding in result.findings if finding.severity is severity]
+        if found:
+            lines += ["", f"  {heading}"] + [f"    - {message}" for message in found]
+    if not result.blocking():
+        lines += ["", "  Nothing stands in the way of this trade."]
+    return "\n".join(lines)
+
+
+def _parse_time(text: str, timezone_name: str) -> datetime:
+    for layout in ("%Y-%m-%d %H:%M", "%Y-%m-%d %H:%M:%S", "%Y-%m-%dT%H:%M", "%Y-%m-%dT%H:%M:%S"):
+        try:
+            return datetime.strptime(text.strip(), layout).replace(tzinfo=ZoneInfo(timezone_name))
+        except ValueError:
+            continue
+    raise ValueError(f'"{text}" is not a time. Write it like "2026-11-13 08:15".')
+
+
+async def run_plan(args: argparse.Namespace) -> int:
+    text = read_post(args.file)
+    try:
+        amount = None if args.amount is None else Decimal(args.amount)
+        fixed_price = None if args.price is None else Decimal(args.price)
+        if (amount is not None and amount <= 0) or (fixed_price is not None and fixed_price <= 0):
+            raise InvalidOperation
+    except InvalidOperation:
+        print("--price and --amount must be numbers above zero.")
+        return 1
+
+    async with await Store.open(config.DB_FILE) as store:
+        settings = store.settings
+        market = open_market()
+        try:
+            await market.start()
+            result = parse_post(text, market.symbols)
+            if not result.signal:
+                print(f"Not a signal: {result.reason}")
+                return 0
+            signal = result.signal
+            print("Signal found")
+            print(describe(signal))
+
+            # Which price to plan at, and which price counts as "when the post went out".
+            price, reference = fixed_price, None
+            price_note = "the live price" if fixed_price is None else "the price you gave"
+            if args.at:
+                try:
+                    posted = _parse_time(args.at, settings["TIMEZONE"])
+                except ValueError as error:
+                    print(f"\n{error}")
+                    return 1
+                reference = await market.price_at(signal.pair, posted)
+                when = f"{posted:%Y-%m-%d %H:%M} {settings['TIMEZONE']}"
+                if reference is None:
+                    print(f"\nBitunix has no price for {signal.pair} at {when}.")
+                    return 1
+                if args.late:
+                    price_note += f"; the post went out at {plain(reference)}, {when}"
+                elif fixed_price is None:
+                    price, price_note = reference, f"the price at {when}"
+
+            broker = PaperBroker(store, market)
+            assessment = await assess(
+                signal,
+                settings=settings,
+                market=market,
+                account=await load_account(broker, store),
+                edits=Edits(amount=amount),
+                reference=reference,
+                price=price,
+            )
+            if assessment.plan is None:
+                print("\nNo plan")
+                print(describe_plan(assessment, ""))
+                return 0
+            print(f"\nPlan at {plain(assessment.price)} ({price_note})")
+            rules = await market.rules(signal.pair)
+            print(describe_plan(assessment, rules.base))
+            print("\nThis only shows the plan. Nothing was placed.")
+            return 0
+        except MarketError as error:
+            print(unreachable(error))
+            return 1
+        finally:
+            await market.close()
+
+
+# --------------------------------------------------------------------------
+# check
+# --------------------------------------------------------------------------
 
 async def run_check() -> int:
     print("Kestrel setup check\n")
@@ -110,6 +282,23 @@ async def run_check() -> int:
         for key, value in store.settings.items():
             note = "  (changed)" if key in changed else ""
             print(f"  {key:<28} {setting_text(value)}{note}")
+        problems = check_settings(store.settings)
+        for problem in problems:
+            print(f"  Problem: {problem}")
+        if not problems:
+            print("  No clashes between the settings.")
+
+    print("\nBitunix:")
+    market = open_market()
+    try:
+        await market.start()
+        usdt = [symbol for symbol in market.symbols if symbol.endswith("USDT")]
+        print(f"  reachable, {len(usdt)} USDT pairs listed")
+    except MarketError as error:
+        print("  " + unreachable(error))
+        return 1
+    finally:
+        await market.close()
     return 0
 
 
@@ -123,10 +312,24 @@ def main(argv: list[str] | None = None) -> int:
     commands.add_parser("check", help="show what is set up")
     parse = commands.add_parser("parse", help="test the signal parser on a post")
     parse.add_argument("file", nargs="?", help="text file holding one post (default: paste it)")
+    plan = commands.add_parser(
+        "plan", help="show the trade the bot would plan for a post (places nothing)")
+    plan.add_argument("file", nargs="?", help="text file holding one post (default: paste it)")
+    plan.add_argument("--at", metavar="TIME",
+                      help='when the post went out, e.g. "2026-11-13 08:15" in your TIMEZONE: '
+                           "plan at the price Bitunix had then")
+    plan.add_argument("--late", action="store_true",
+                      help="with --at: plan at the live price, as if the post were only found now")
+    plan.add_argument("--price", help="plan at this market price instead of the live one")
+    plan.add_argument("--amount", help="use this amount in USDT instead of DEFAULT_AMOUNT_USDT")
     args = cli.parse_args(argv)
 
     if args.command == "parse":
         return run_parse(args.file)
+    if args.command == "plan":
+        if args.late and not args.at:
+            cli.error("--late needs --at")
+        return asyncio.run(run_plan(args))
 
     setup_logging()
     return asyncio.run(run_check())

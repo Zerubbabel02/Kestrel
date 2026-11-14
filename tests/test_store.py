@@ -1,12 +1,21 @@
 """Store tests. Each test gets its own throwaway database file."""
 
 import sqlite3
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal as D
 
 import pytest
 
-from kestrel.models import Direction, EntryKind, Signal
+from kestrel.models import (
+    Book,
+    Direction,
+    EntryKind,
+    ExitReason,
+    Signal,
+    Trade,
+    TradeStatus,
+)
 from kestrel.parser import parse_post
 from kestrel.store import MIGRATIONS, Store
 
@@ -212,8 +221,129 @@ async def test_times_must_carry_a_timezone(tmp_path):
 
 
 # --------------------------------------------------------------------------
+# Trades
+# --------------------------------------------------------------------------
+
+def a_trade(**changes) -> Trade:
+    """An open paper long on ETH, the way the paper broker would save it."""
+    values = dict(
+        id=0, signal_id=None, book=Book.OWNER, mode="paper", status=TradeStatus.OPEN,
+        pair="ETHUSDT", direction=Direction.LONG, leverage=5, quantity=D("0.012"),
+        entry_kind=EntryKind.MARKET, limit_price=None,
+        take_profit=D("2100"), stop_loss=D("1900"), mmr=D("0.003"), margin=D("4.8"),
+        created_at=POSTED, checked_at=POSTED, opened_at=POSTED,
+        fill_price=D("2000"), entry_fee=D("0.0144"), liquidation_price=D("1604.8144433299899"),
+        plan={"pair": "ETHUSDT", "sources": {"sl": "signal"}},
+    )
+    values.update(changes)
+    return Trade(**values)
+
+
+def closed(trade: Trade, pnl: str, after: timedelta = timedelta(hours=1)) -> Trade:
+    return replace(
+        trade, status=TradeStatus.CLOSED, closed_at=trade.opened_at + after,
+        exit_price=D("2100"), exit_fee=D("0.01512"), exit_reason=ExitReason.TP, pnl=D(pnl),
+    )
+
+
+async def test_trade_round_trip_keeps_every_value(tmp_path):
+    path = tmp_path / "t.db"
+    async with await Store.open(path) as store:
+        signal_id = await store.add_signal(FULL_SIGNAL, source="manual", raw_text="x", posted_at=POSTED)
+        saved = await store.add_trade(a_trade(signal_id=signal_id))
+        assert saved.id == 1
+        assert await store.get_trade(1) == saved
+        assert await store.get_trade(99) is None
+
+        finished = closed(saved, "1.17048")
+        await store.save_trade(finished)
+    async with await Store.open(path) as store:   # and it is still all there after a restart
+        assert await store.get_trade(1) == finished
+
+
+async def test_a_waiting_limit_order_round_trip(tmp_path):
+    async with await Store.open(tmp_path / "t.db") as store:
+        waiting = a_trade(
+            status=TradeStatus.PENDING, entry_kind=EntryKind.PRICE, limit_price=D("1950"),
+            expires_at=POSTED + timedelta(minutes=30),
+            opened_at=None, fill_price=None, entry_fee=None, liquidation_price=None,
+        )
+        saved = await store.add_trade(waiting)
+        assert await store.get_trade(saved.id) == saved
+        assert saved.is_active
+
+
+async def test_active_trades_are_the_open_and_the_waiting_ones(tmp_path):
+    async with await Store.open(tmp_path / "t.db") as store:
+        mine = await store.add_trade(a_trade())
+        waiting = await store.add_trade(a_trade(status=TradeStatus.PENDING, pair="AKEUSDT"))
+        baseline = await store.add_trade(a_trade(book=Book.BASELINE))
+        live = await store.add_trade(a_trade(mode="live", pair="TAUSDT"))
+        await store.add_trade(closed(a_trade(), "1"))
+        await store.add_trade(a_trade(status=TradeStatus.CANCELLED))
+
+        assert [t.id for t in await store.active_trades()] == [mine.id, waiting.id, baseline.id, live.id]
+        assert [t.id for t in await store.active_trades(mode="paper")] == [mine.id, waiting.id, baseline.id]
+        assert [t.id for t in await store.active_trades(book=Book.OWNER, mode="paper")] == [mine.id, waiting.id]
+        assert [t.id for t in await store.active_trades(book=Book.BASELINE)] == [baseline.id]
+
+
+async def test_realised_pnl_is_per_book_and_can_start_from_a_moment(tmp_path):
+    async with await Store.open(tmp_path / "t.db") as store:
+        assert await store.realised_pnl(Book.OWNER) == 0
+        await store.add_trade(closed(a_trade(), "1.5", after=timedelta(hours=1)))
+        await store.add_trade(closed(a_trade(), "-4", after=timedelta(hours=5)))
+        await store.add_trade(closed(a_trade(book=Book.BASELINE), "2"))
+        await store.add_trade(closed(a_trade(mode="live"), "100"))
+        await store.add_trade(a_trade())   # still open: no result yet
+
+        assert await store.realised_pnl(Book.OWNER, mode="paper") == D("-2.5")
+        assert await store.realised_pnl(Book.BASELINE) == D("2")
+        assert await store.realised_pnl(Book.OWNER) == D("97.5")   # paper and live together
+        # Only what closed three hours after the start, or later.
+        assert await store.realised_pnl(Book.OWNER, mode="paper", since=POSTED + timedelta(hours=3)) == D("-4")
+        assert [t.pnl for t in await store.closed_trades(Book.OWNER, mode="paper")] == [D("1.5"), D("-4")]
+
+
+async def test_a_trade_with_an_unknown_mode_is_refused(tmp_path):
+    async with await Store.open(tmp_path / "t.db") as store:
+        with pytest.raises(sqlite3.IntegrityError):
+            await store.add_trade(a_trade(mode="demo"))
+
+
+async def test_a_version_2_database_gets_the_trades_table(tmp_path):
+    path = tmp_path / "old.db"
+    old = sqlite3.connect(path)   # the database as Milestone 1 left it
+    old.executescript(MIGRATIONS[0] + MIGRATIONS[1] + "PRAGMA user_version = 2;")
+    old.execute(
+        "INSERT INTO signals (source, posted_at, detected_at, raw_text, pair, direction) "
+        "VALUES ('manual', '2026-11-14T09:30:00+00:00', '2026-11-14T09:30:01+00:00', 'x', 'AKEUSDT', 'LONG')"
+    )
+    old.commit()
+    old.close()
+
+    async with await Store.open(path) as store:
+        assert await store.schema_version() == len(MIGRATIONS)
+        assert (await store.get_signal(1)).signal == Signal("AKEUSDT", Direction.LONG)   # nothing lost
+        saved = await store.add_trade(a_trade(signal_id=1))
+        assert (await store.get_trade(saved.id)).signal_id == 1
+
+
+# --------------------------------------------------------------------------
 # State and events
 # --------------------------------------------------------------------------
+
+async def test_the_pause_switch_survives_a_restart(tmp_path):
+    path = tmp_path / "t.db"
+    async with await Store.open(path) as store:
+        assert await store.is_paused() is False
+        await store.set_paused(True)
+        assert await store.is_paused() is True
+    async with await Store.open(path) as store:
+        assert await store.is_paused() is True
+        await store.set_paused(False)
+        assert await store.is_paused() is False
+
 
 async def test_last_message_id_only_moves_forward(tmp_path):
     path = tmp_path / "t.db"

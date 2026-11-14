@@ -96,7 +96,11 @@ def test_secrets_never_show_in_repr(tmp_path):
 
 def test_defaults_match_the_brief():
     defaults = default_settings()
-    assert len(defaults) == 23
+    assert len(defaults) == 27   # the brief's 23, and four added with the risk engine and paper broker
+    assert defaults["DEFAULT_LEVERAGE"] == 5
+    assert defaults["LIQ_BUFFER_PCT"] == D("10")
+    assert defaults["PAPER_BALANCE_USDT"] == D("100")
+    assert defaults["PAPER_POLL_SEC"] == 3
     assert defaults["MODE"] == "paper"
     assert defaults["DEFAULT_AMOUNT_USDT"] == D("5")
     assert defaults["MAX_LEVERAGE"] == 5
@@ -148,6 +152,11 @@ def test_valid_values(key, text, expected):
     ("TIMEZONE", "Africa"),
     ("TP_PICK", "middle"),
     ("PAPER_TAKER_FEE", "0.5"),
+    ("PAPER_BALANCE_USDT", "0"),
+    ("PAPER_POLL_SEC", "0"),
+    ("LIQ_BUFFER_PCT", "100"),
+    ("LIQ_BUFFER_PCT", "-1"),
+    ("DEFAULT_LEVERAGE", "0"),
     ("SL_FAIL_ACTION", "ignore"),
     ("NOT_A_SETTING", "1"),
 ])
