@@ -10,7 +10,7 @@ Full specification: [BUILD_BRIEF.md](BUILD_BRIEF.md)
 
 ## Status
 
-Milestones 1 to 4 are built. The listener reads the signal channel and every signal becomes a card in your control bot. You edit it, approve it, and the paper broker trades it at live Bitunix prices. Every channel signal is also traded in the baseline book, to measure the provider. Nothing in the code can place a real order.
+Milestones 1 to 5 are built. The listener reads the signal channel and every signal becomes a card in your control bot. You edit it, approve it, and the paper broker trades it at live Bitunix prices. Every channel signal is also traded in the baseline book, to measure the provider. Night auto mode can place a channel signal by itself inside the night window, but it is **off** until you switch it on. Nothing in the code can place a real order.
 
 | # | Milestone | State |
 |---|---|---|
@@ -18,8 +18,8 @@ Milestones 1 to 4 are built. The listener reads the signal channel and every sig
 | 2 | Market data and paper broker | Done |
 | 3 | Control bot | Done |
 | 4 | Listener | Done |
-| 5 | Night auto mode | Next |
-| 6 | Live broker (only when the owner asks) | |
+| 5 | Night auto mode | Done |
+| 6 | Live broker (only when the owner asks) | Next, when asked |
 | 7 | Deployment | |
 
 ## Setup
@@ -235,6 +235,8 @@ Waiting for your answer until 16:30.
 
 The prices on a card are from the moment it was last drawn. The card is drawn again each time you edit it or tap Approve.
 
+The last line says where the card stands: waiting until a time, approved, rejected or expired. A night card that counts down says `🌙 Auto-executes at 01:31:00` instead (see "Night auto mode" below).
+
 ### Editing
 
 Tap **Amount**, **Leverage**, **Entry**, **TP** or **SL**. The bot asks for the new value and takes your next message as the answer. The same card is then redrawn in place.
@@ -255,6 +257,39 @@ Tap **Amount**, **Leverage**, **Entry**, **TP** or **SL**. The bot asks for the 
 A stop loss or take profit that you typed is never swapped for a default behind your back. If the price moves through it while the card waits, Approve is refused until you type another one.
 
 **Reject** closes the card. A card that gets no answer within `CARD_TTL_MIN` **expires** and can never execute. Working on a card (an edit, or an Approve that was refused or answered with a warning) gives it its full time again. A closed card keeps its text and loses its buttons.
+
+### Night auto mode
+
+Night auto mode places a channel signal without a tap, while you sleep. It is **off** until you send `/auto on`. `/auto on` answers with the settings it will use, so check them there first.
+
+When it is on and a channel signal arrives inside the night window (`AUTO_WINDOW_START` to `AUTO_WINDOW_END`, on your clock in `TIMEZONE`), the card counts down:
+
+```
+🌙 Auto-executes at 01:31:00 unless you tap a button. A tap stops the countdown, and the card then waits for your answer until 02:00.
+```
+
+- If nobody touches the card for `AUTO_TIMEOUT_SEC`, the bot works the plan out again at that moment, with `NIGHT_AMOUNT_USDT`, and runs every guard. If all of them pass, the trade is placed and the bot reports it, marked `🌙 Night auto mode placed this trade`.
+- If a guard stands in the way, nothing is placed. The card says why (`🌙 Auto mode did not place this trade: ...`) and then waits for Approve like a daytime card, until `CARD_TTL_MIN`. A warning that would need a second tap by day (the price has run past `SLIPPAGE_LIMIT_PCT`, or has reached the signal's TP) also makes auto mode skip.
+- A night card keeps the night amount for its whole life, even after you tap it, unless you edit the amount. Approve places what the card shows.
+
+**What stops a countdown.** Any tap on the card (an edit button, Approve, Reject), a channel edit of the post, `/auto off` (or `/set AUTO_ENABLED false`), and a restart of the bot. The card says which one. A stopped countdown never starts again: the card waits for your answer. `/pause` does not stop a countdown, but the pause guard refuses the trade when it runs out.
+
+**What never auto-executes.** These cards get no countdown, even inside the window. Each says why, and waits for Approve with the daytime amount:
+
+- manual cards (`/trade`, or a photo) and `LATE` cards;
+- an inferred pair or direction (`PAIR INFERRED`, `DIRECTION INFERRED`);
+- a signal whose own SL was on the wrong side of the entry, so that the default SL replaced it. The post is probably bad, or a number was misread. An SL replaced for being at or beyond liquidation does not hold a card back.
+- a post whose direction comes from the word `sell` and that has no TP and no SL. It may mean "close the trade", not "open a short".
+- a pair Bitunix does not list (it has no Approve button anyway).
+
+**The two limits that bind auto mode only:**
+
+- `MAX_AUTO_TRADES_PER_NIGHT`: auto mode places at most this many trades between the opening of the window and its end. Then it refuses, and the card waits.
+- `DAILY_LOSS_LIMIT_USDT`: when your trades' losses since midnight reach it, auto mode **switches itself off** and tells you, and every countdown stops. It stays off until you send `/auto on`. Turning it back on the same day is allowed, but the bot warns that today's loss still refuses auto trades, and the first refusal switches it off again.
+
+A card that arrives inside the window and counts down past `AUTO_WINDOW_END` still executes: arriving inside the window is what counts.
+
+`/status` shows whether auto mode is on, the window, whether it is night now, the auto trades tonight and the cards counting down.
 
 ### After the order
 
@@ -297,16 +332,16 @@ Send `/trade` followed by the trade, or a photo with the trade as its caption:
 | Command | What it does |
 |---|---|
 | `/start` | Says what the bot does and lists the commands. |
-| `/status` | Mode, pause switch, auto state, whether the channel is being read, open positions, waiting cards, free balance, today's result. |
+| `/status` | Mode, pause switch, auto mode (its window, auto trades tonight, cards counting down), whether the channel is being read, open positions, waiting cards, free balance, today's result. |
 | `/positions` | Open positions and waiting limit orders, with the result so far. |
 | `/trade <text>` | Makes a card for a trade of your own. |
 | `/close <pair>` | Closes the position on that pair at the market price, or cancels its waiting limit order. Works while paused. |
 | `/stats` | Wins, losses, win rate, average win and loss, total after fees, and expectancy. Your trades and the baseline book are shown apart, each led by its number of closed trades. |
-| `/export` | Sends two CSV files: every signal and every trade. The `signal_id` column links them. The signals file also has the price at the time of each post, what the baseline book did with it, and the best and worst price in the 24 and 72 hours after it. |
+| `/export` | Sends two CSV files: every signal and every trade. The `signal_id` column links them. The signals file also has the price at the time of each post, what the baseline book did with it, and the best and worst price in the 24 and 72 hours after it. In the trades file, `auto` says which trades night auto mode placed. |
 | `/settings` | Lists every setting. Changed ones are marked `*`. |
 | `/set <KEY> <value>` | Changes a setting. `/set KEY` alone explains that setting. |
 | `/pause`, `/resume` | The kill switch. While paused, nothing executes. |
-| `/auto on`, `/auto off` | Sets the night auto switch. Auto-execution itself is Milestone 5, so for now the switch changes nothing. |
+| `/auto on`, `/auto off` | Night auto mode. `/auto on` lists the settings it will use. `/auto off` stops every countdown. `/auto` alone says whether it is on. |
 | `/paper` | Paper mode. It is the only mode there is so far. |
 | `/live confirm` | Answers that live trading is not built yet (Milestone 6). The mode stays `paper`. |
 | `/cancel` | Drops the question the bot is asking. |
@@ -316,6 +351,7 @@ Send `/trade` followed by the trade, or a photo with the trade as its caption:
 | Path | Job |
 |---|---|
 | [kestrel/listener.py](kestrel/listener.py) | Reads the channel as a Telegram user, with Telethon. Read-only. Catches up after a restart or a lost connection. |
+| [kestrel/auto.py](kestrel/auto.py) | Night auto mode: the window, which cards may count down, and their timers. |
 | [kestrel/pipeline.py](kestrel/pipeline.py) | What happens to each channel post: a card, an update passed on, or nothing. Edited posts. |
 | [kestrel/ledger.py](kestrel/ledger.py) | The signal ledger: the baseline book, and the best and worst price after each signal. |
 | [kestrel/parser.py](kestrel/parser.py) | Turns the text of a post into a `Signal`, or says why it is not one. |
@@ -337,7 +373,7 @@ Send `/trade` followed by the trade, or a photo with the trade as its caption:
 
 `cards.py` and `stats.py` are not in the brief's module table. They were split out of `bot.py` to keep it readable. For the same reason, `pipeline.py` and `ledger.py` hold what the brief puts under the listener and paper mode: `listener.py` only deals with Telegram.
 
-Still to come, each in its milestone: `auto.py`, `brokers/bitunix.py`.
+Still to come: `brokers/bitunix.py`, in Milestone 6. `auto.py` decides which cards may count down and runs the timers; placing the order is in `bot.py` (`fire_due`), next to Approve, Reject and expiry.
 
 ## How the parser reads a post
 
@@ -351,6 +387,8 @@ Two gaps are filled in from the rest of the post. The signal is then marked **in
 - **Pair inferred.** A direction with no pair near it, in a post that names exactly one pair. That pair is used.
 
 An inferred signal never auto-executes at night. Its card always waits for Approve.
+
+The parser also notes when the direction came from the word `sell`. Such a post with no TP and no SL never auto-executes at night either.
 
 ## How a plan is built
 
@@ -452,7 +490,7 @@ When the bot itself is running, a failed price request is tried three times and 
 Parser:
 
 - One post gives one signal. If a post holds two signals, only the first is read.
-- `sell` is read as short, as the brief says. A post such as `Ake/usdt` / `Sell now` that means "close the trade" would produce a short card.
+- `sell` is read as short, as the brief says. A post such as `Ake/usdt` / `Sell now` that means "close the trade" produces a short card. With no TP and no SL that card never auto-executes: it waits for your Approve, at night too.
 - A coin written without `/usdt` (`AKE long`) is only accepted next to the direction word, and never when its name is an everyday word. Write `HOME/USDT`, not `HOME`.
 
 Risk engine:
@@ -475,6 +513,13 @@ Control bot:
 - `/stats` calls fewer than 30 closed trades a small sample. The 30 is a rule of thumb in [kestrel/stats.py](kestrel/stats.py), not a setting.
 - A card that Telegram could not deliver (the bot's connection was down at that moment) is not sent again. The signal and its baseline trade are still recorded, and the event log says `card_not_sent`.
 
+Night auto mode:
+
+- A countdown lives in memory. After a restart it is not resumed: the card says so and waits for Approve.
+- A card held back at night (late, inferred, a bare sell, an SL on the wrong side) keeps its note if the channel edits the post. It still waits for Approve.
+- `DAILY_LOSS_LIMIT_USDT` counts the losses of all your trades since midnight in `TIMEZONE`, the ones you approved too, not only the auto trades.
+- The window is checked when the card arrives, not when it fires: a card that arrives at 06:59 fires after 07:00.
+
 Listener:
 
 - On the very first run the bot starts from the newest post. The channel's history is not traded in the baseline book.
@@ -489,6 +534,6 @@ Listener:
 - The Telegram session file and the database are never committed. On Linux the session file is closed to other users.
 - The listener only reads the channel. It never sends, joins, reacts or forwards. The tests play Telegram with a client that has only reading methods, so any other call would fail them.
 - The control bot answers only `OWNER_ID`, and only in the private chat.
-- Nothing executes without a tap on Approve, and Approve runs every guard again first.
+- Nothing executes without a tap on Approve, and Approve runs every guard again first. The one exception is night auto mode. It is off until you send `/auto on`, works only inside the night window and only for channel signals that nothing holds back, and runs every guard (plus its own two) at the moment it fires.
 - Live trading stays off until two separate switches are turned on.
 - Nothing built so far can place a real order. The paper broker only writes to the local database.

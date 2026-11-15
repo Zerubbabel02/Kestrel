@@ -51,11 +51,20 @@ class Signal:
     amount: Decimal | None = None            # "amt 10" in a manual trade caption
     direction_inferred: bool = False         # no long/short word; read from TP being above or below SL
     pair_inferred: bool = False              # no pair beside the direction; the only pair the post names
+    direction_from_sell: bool = False        # the direction word was "sell"
 
     @property
     def is_inferred(self) -> bool:
         """True when the pair or the direction was worked out, not stated. Never auto-execute these."""
         return self.direction_inferred or self.pair_inferred
+
+    @property
+    def may_mean_close(self) -> bool:
+        """A bare "sell" with no TP and no SL. It may mean "close the trade", not "open a short".
+
+        Such a signal never auto-executes at night (an owner's rule, added for Milestone 5).
+        """
+        return self.direction_from_sell and not self.take_profits and self.stop_loss is None
 
 
 # A post older than this when the bot first sees it is LATE (brief, section 4).
@@ -182,6 +191,7 @@ class Change:
     original: Decimal | int
     used: Decimal | int
     reason: str
+    code: str = ""                   # short fixed name for code to check, e.g. "wrong_side"
 
 
 @dataclass(frozen=True)
@@ -328,6 +338,14 @@ class Card:
     approved_at: datetime | None = None
     closed_at: datetime | None = None    # when it was executed (the order was confirmed), rejected or expired
     trade_id: int | None = None
+    # Night auto mode (auto.py). `night` cards plan with NIGHT_AMOUNT_USDT for
+    # their whole life, unless the owner edits the amount. `auto_at` is when
+    # the timer fires; None when no timer runs. `auto_note` says on the card
+    # why it waits for Approve, or what auto mode did.
+    night: bool = False
+    auto_at: datetime | None = None
+    auto_note: str = ""
+    auto_executed: bool = False          # placed by auto mode, not by a tap on Approve
 
 
 def plain(value: Decimal) -> str:

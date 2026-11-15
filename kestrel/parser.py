@@ -21,6 +21,10 @@ so its card says so and it never auto-executes:
   TP above SL means long, below means short (`direction_inferred`).
 * A direction with no pair near it, in a post that names exactly one pair.
   That pair is used (`pair_inferred`).
+
+A direction that comes from the word "sell" is marked too
+(`direction_from_sell`). With no TP and no SL such a post may mean "close
+the trade" rather than "open a short", so it never auto-executes at night.
 """
 
 from __future__ import annotations
@@ -435,6 +439,7 @@ def _signal_at(
         pair=pair,
         direction=_DIRECTION_WORDS[direction.group(1)],
         pair_inferred=pair_inferred,
+        direction_from_sell=direction.group(1) == "sell",
         **fields,
     )
 

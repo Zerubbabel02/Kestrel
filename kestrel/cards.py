@@ -12,9 +12,10 @@ A card message is made of two parts:
 
 * the body (`card_body`): the signal, the plan and what stands in its way.
   The bot saves it with the card.
-* the last line (`card_message`): "waiting until 15:02", "Approved",
-  "Rejected" or "Expired". A card that is closed gets its last line changed
-  and its buttons removed, with no need to fetch prices again.
+* the last line (`card_message`): "waiting until 15:02", "auto-executes at
+  01:23:45", "Approved", "Rejected" or "Expired", with the night auto note
+  above it. A card that is closed gets its last line changed and its buttons
+  removed, with no need to fetch prices again.
 """
 
 from __future__ import annotations
@@ -255,17 +256,28 @@ def card_body(
 
 
 def card_message(card: Card, timezone_name: str) -> str:
-    """The whole card message: the saved body, then one line saying where the card stands."""
+    """The whole card message: the saved body, the night auto note if there is one, and a last
+    line saying where the card stands."""
     when = local(card.closed_at or card.expires_at, timezone_name, "%H:%M:%S")
-    if card.status is CardStatus.WAITING:
-        last = f"Waiting for your answer until {local(card.expires_at, timezone_name)}."
+    until = local(card.expires_at, timezone_name)
+    if card.status is CardStatus.WAITING and card.auto_at is not None:
+        last = (f"🌙 <b>Auto-executes at {local(card.auto_at, timezone_name, '%H:%M:%S')}</b> unless you tap "
+                f"a button. A tap stops the countdown, and the card then waits for your answer until {until}.")
+    elif card.status is CardStatus.WAITING:
+        last = f"Waiting for your answer until {until}."
+    elif card.status is CardStatus.EXECUTED and card.auto_executed:
+        last = f"🌙 ✅ <b>Auto-executed</b> at {when}. The order was placed."
     elif card.status is CardStatus.EXECUTED:
         last = f"✅ <b>Approved</b> at {when}. The order was placed."
     elif card.status is CardStatus.REJECTED:
         last = f"❌ <b>Rejected</b> at {when}."
     else:
         last = f"⌛ <b>Expired</b> at {when}. It was not answered in time and can no longer be approved."
-    return f"{card.text}\n\n{last}"
+    # Why a night card waits, or what auto mode did. It stops mattering once the owner has answered.
+    note = ""
+    if card.auto_note and card.status in (CardStatus.WAITING, CardStatus.EXPIRED):
+        note = escape(card.auto_note, quote=False) + "\n"
+    return f"{card.text}\n\n{note}{last}"
 
 
 def card_buttons(card: Card, result: Assessment | None, *, warned: bool = False) -> list[list[Button]]:

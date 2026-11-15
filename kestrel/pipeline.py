@@ -24,7 +24,9 @@ waits its turn.
 An edited post:
 
 * Its card is still waiting: the post is read again and the card redrawn
-  with the new values. The owner's own edits on the card stay.
+  with the new values. The owner's own edits on the card stay. A night card
+  that was counting down to auto-execute stops counting and waits for
+  Approve, because the owner has not seen the new values.
 * Its card is closed (approved, rejected or expired): nothing changes. If the
   trade was placed, the owner is told about the edit.
 * It was not a signal before and is one now: it is handled as a new signal,
@@ -286,6 +288,7 @@ class Pipeline:
             return TOO_LATE
 
         if result.signal is None:
+            await self._control.stop_countdown(record.id)   # a night card must not auto-execute a withdrawn call
             for card in waiting:
                 await self._control.reply_to_card(card, no_longer_a_signal_text(result.reason))
             return NO_LONGER_A_SIGNAL

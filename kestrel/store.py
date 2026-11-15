@@ -184,6 +184,18 @@ MIGRATIONS = [
 
     CREATE INDEX cards_by_signal ON cards (signal_id);
     """,
+    # Version 6: night auto mode. `direction_from_sell` marks a signal whose
+    # direction came from the word "sell". On a card, `night` means it plans
+    # with NIGHT_AMOUNT_USDT, `auto_at` is when its auto-execute timer fires
+    # (NULL: no timer), `auto_note` says why it waits or what auto mode did,
+    # and `auto_executed` marks a card that auto mode placed.
+    """
+    ALTER TABLE signals ADD COLUMN direction_from_sell INTEGER NOT NULL DEFAULT 0;
+    ALTER TABLE cards ADD COLUMN night INTEGER NOT NULL DEFAULT 0;
+    ALTER TABLE cards ADD COLUMN auto_at TEXT;
+    ALTER TABLE cards ADD COLUMN auto_note TEXT NOT NULL DEFAULT '';
+    ALTER TABLE cards ADD COLUMN auto_executed INTEGER NOT NULL DEFAULT 0;
+    """,
 ]
 
 
@@ -219,6 +231,7 @@ def _signal_columns(signal: Signal) -> dict[str, Any]:
         "amount": _price_text(signal.amount),
         "direction_inferred": int(signal.direction_inferred),
         "pair_inferred": int(signal.pair_inferred),
+        "direction_from_sell": int(signal.direction_from_sell),
     }
 
 
@@ -236,6 +249,7 @@ def _signal_record(row: aiosqlite.Row) -> SignalRecord:
         amount=_price(row["amount"]),
         direction_inferred=bool(row["direction_inferred"]),
         pair_inferred=bool(row["pair_inferred"]),
+        direction_from_sell=bool(row["direction_from_sell"]),
     )
     return SignalRecord(
         id=row["id"],
@@ -369,6 +383,10 @@ def _card_columns(card: Card) -> dict[str, Any]:
         "approved_at": _opt_time_text(card.approved_at),
         "closed_at": _opt_time_text(card.closed_at),
         "trade_id": card.trade_id,
+        "night": int(card.night),
+        "auto_at": _opt_time_text(card.auto_at),
+        "auto_note": card.auto_note,
+        "auto_executed": int(card.auto_executed),
     }
 
 
@@ -388,6 +406,10 @@ def _card(row: aiosqlite.Row) -> Card:
         approved_at=_opt_time(row["approved_at"]),
         closed_at=_opt_time(row["closed_at"]),
         trade_id=row["trade_id"],
+        night=bool(row["night"]),
+        auto_at=_opt_time(row["auto_at"]),
+        auto_note=row["auto_note"],
+        auto_executed=bool(row["auto_executed"]),
     )
 
 
@@ -664,6 +686,20 @@ class Store:
             "SELECT * FROM cards WHERE status = 'waiting' ORDER BY id"
         ) as cursor:
             return [_card(row) for row in await cursor.fetchall()]
+
+    async def count_auto_executed(self, since: datetime) -> int:
+        """How many cards auto mode has placed since this time. For MAX_AUTO_TRADES_PER_NIGHT."""
+        async with self._db.execute(
+            "SELECT COUNT(*) FROM cards WHERE auto_executed = 1 AND closed_at >= ?", (_time_text(since),)
+        ) as cursor:
+            return (await cursor.fetchone())[0]
+
+    async def auto_trade_ids(self) -> set[int]:
+        """The IDs of the trades that auto mode placed. For /export."""
+        async with self._db.execute(
+            "SELECT trade_id FROM cards WHERE auto_executed = 1 AND trade_id IS NOT NULL"
+        ) as cursor:
+            return {row["trade_id"] for row in await cursor.fetchall()}
 
     async def cards_for_signal(self, signal_id: int) -> list[Card]:
         """Every card sent for this signal, oldest first."""

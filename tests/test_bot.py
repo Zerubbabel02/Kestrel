@@ -930,17 +930,19 @@ async def test_set_warns_when_the_settings_clash(tmp_path, bitunix):
         assert "⚠️ DEFAULT_SL_PCT (20%) is too wide at 5x" in env.telegram.last
 
 
-async def test_auto_only_flips_the_switch_and_says_that_it_does_nothing_yet(tmp_path, bitunix):
+async def test_auto_on_and_off_flip_the_switch(tmp_path, bitunix):
+    # The night auto mode itself is tested in test_auto.py.
     async with chat(tmp_path, bitunix) as env:
         await env.phone.send("/auto")
         assert env.telegram.last == "Auto mode is off. Send /auto on or /auto off."
         await env.phone.send("/auto on")
         assert env.store.settings["AUTO_ENABLED"] is True
-        assert "Night auto-execution is not built yet (Milestone 5)" in env.telegram.last
+        assert "Auto mode is switched on." in env.telegram.last
         await env.phone.send("/status")
-        assert "Auto mode: on. Night auto-execution is not built yet" in env.telegram.last
+        assert "Auto mode: on, window 00:00 to 07:00 (Africa/Lagos), outside it now." in env.telegram.last
         await env.phone.send("/auto off")
         assert env.store.settings["AUTO_ENABLED"] is False
+        assert env.telegram.last == "Auto mode is switched off. Every card waits for Approve."
 
 
 async def test_positions_lists_open_trades_and_waiting_orders(tmp_path, bitunix):
@@ -1001,11 +1003,11 @@ async def test_export_sends_the_signals_and_the_trades_as_two_files(tmp_path, bi
         assert trades_name == "kestrel_trades_20261114_1200.csv"
         header, row = signals.splitlines()
         assert header.startswith("signal_id,source,channel_id,message_id,posted_at_utc")
-        assert row == ("1,manual,,,2026-11-14 12:00:00,2026-11-14 12:00:00,no,ETHUSDT,LONG,no,no,market,"
+        assert row == ("1,manual,,,2026-11-14 12:00:00,2026-11-14 12:00:00,no,ETHUSDT,LONG,no,no,no,market,"
                        ",,,2100,1900,5,,,,,,,,,,,,ETH long entry cmp tp 2100 sl 1900 lev 5")
         header, row = trades.splitlines()
-        assert header.startswith("trade_id,signal_id,book,mode,status,pair,direction")
-        assert row.startswith("1,1,owner,paper,open,ETHUSDT,LONG,5,0.012,market,,2100,1900,4.8,")
+        assert header.startswith("trade_id,signal_id,book,auto,mode,status,pair,direction")
+        assert row.startswith("1,1,owner,no,paper,open,ETHUSDT,LONG,5,0.012,market,,2100,1900,4.8,")
         assert env.telegram.texts[-2:] == [
             "Signals: 1", "Trades of both books: 1. The signal_id column links to the signals file."]
 

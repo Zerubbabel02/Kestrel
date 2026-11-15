@@ -11,7 +11,7 @@ from __future__ import annotations
 import csv
 import io
 from collections import Counter
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from decimal import Decimal
@@ -169,7 +169,8 @@ def signals_csv(records: Iterable[SignalRecord],
     ranges = ranges or {}
     header = [
         "signal_id", "source", "channel_id", "message_id", "posted_at_utc", "detected_at_utc", "late",
-        "pair", "direction", "pair_inferred", "direction_inferred", "entry_kind", "entry_price",
+        "pair", "direction", "pair_inferred", "direction_inferred", "direction_from_sell", "entry_kind",
+        "entry_price",
         "entry_low", "entry_high", "take_profits", "stop_loss", "leverage", "amount", "post_price",
         "baseline",
     ]
@@ -181,7 +182,7 @@ def signals_csv(records: Iterable[SignalRecord],
         row = [
             record.id, record.source, record.channel_id, record.message_id, record.posted_at,
             record.detected_at, record.is_late, record.signal.pair, record.signal.direction.value,
-            record.signal.pair_inferred, record.signal.direction_inferred,
+            record.signal.pair_inferred, record.signal.direction_inferred, record.signal.direction_from_sell,
             record.signal.entry_kind.value if record.signal.entry_kind else None,
             record.signal.entry_price, record.signal.entry_low, record.signal.entry_high,
             " ".join(plain(tp) for tp in record.signal.take_profits),
@@ -194,17 +195,21 @@ def signals_csv(records: Iterable[SignalRecord],
     return _csv(header, rows)
 
 
-def trades_csv(trades: Iterable[Trade]) -> str:
-    """Every trade of both books as CSV text, one row each. `signal_id` links to the signals file."""
+def trades_csv(trades: Iterable[Trade], auto_ids: Collection[int] = ()) -> str:
+    """Every trade of both books as CSV text, one row each. `signal_id` links to the signals file.
+
+    `auto_ids` are the trades night auto mode placed: their `auto` column is True.
+    """
     header = [
-        "trade_id", "signal_id", "book", "mode", "status", "pair", "direction", "leverage", "quantity",
+        "trade_id", "signal_id", "book", "auto", "mode", "status", "pair", "direction", "leverage", "quantity",
         "entry_kind", "limit_price", "take_profit", "stop_loss", "margin", "created_at_utc",
         "opened_at_utc", "fill_price", "entry_fee", "liquidation_price", "closed_at_utc", "exit_price",
         "exit_fee", "exit_reason", "pnl",
     ]
     rows = (
         [
-            trade.id, trade.signal_id, trade.book.value, trade.mode, trade.status.value, trade.pair,
+            trade.id, trade.signal_id, trade.book.value, trade.id in auto_ids, trade.mode, trade.status.value,
+            trade.pair,
             trade.direction.value, trade.leverage, trade.quantity, trade.entry_kind.value,
             trade.limit_price, trade.take_profit, trade.stop_loss, trade.margin, trade.created_at,
             trade.opened_at, trade.fill_price, trade.entry_fee, trade.liquidation_price,

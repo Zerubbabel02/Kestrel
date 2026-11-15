@@ -161,7 +161,7 @@ def test_the_signals_file_has_one_row_per_signal_and_keeps_the_post_whole():
         "signal_id": "4", "source": "channel", "channel_id": "-100123", "message_id": "77",
         "posted_at_utc": "2026-11-14 09:30:05", "detected_at_utc": "2026-11-14 09:33:00", "late": "yes",
         "pair": "AKEUSDT", "direction": "LONG", "pair_inferred": "no", "direction_inferred": "yes",
-        "entry_kind": "range", "entry_price": "0.00265", "entry_low": "0.0026", "entry_high": "0.0027",
+        "direction_from_sell": "no", "entry_kind": "range", "entry_price": "0.00265", "entry_low": "0.0026", "entry_high": "0.0027",
         "take_profits": "0.4 0.5", "stop_loss": "0.002", "leverage": "5", "amount": "", "post_price": "",
         "baseline": "", "best_24h": "", "worst_24h": "", "best_24h_pct": "", "worst_24h_pct": "",
         "best_72h": "", "worst_72h": "", "best_72h_pct": "", "worst_72h_pct": "", "text": post,
@@ -175,9 +175,9 @@ def test_the_trades_file_has_one_row_per_trade_of_either_book():
     waiting = a_trade(id=2, signal_id=None, book=Book.BASELINE, status=TradeStatus.PENDING,
                       entry_kind=EntryKind.PRICE, limit_price=D("1950"),
                       opened_at=None, fill_price=None, entry_fee=None, liquidation_price=None)
-    first, second = read(trades_csv([a_trade("1.17048"), waiting]))
+    first, second = read(trades_csv([a_trade("1.17048"), waiting], auto_ids={1}))
     assert first == {
-        "trade_id": "1", "signal_id": "4", "book": "owner", "mode": "paper", "status": "closed",
+        "trade_id": "1", "signal_id": "4", "book": "owner", "auto": "yes", "mode": "paper", "status": "closed",
         "pair": "ETHUSDT", "direction": "LONG", "leverage": "5", "quantity": "0.012",
         "entry_kind": "market", "limit_price": "", "take_profit": "2100", "stop_loss": "1900",
         "margin": "4.8", "created_at_utc": "2026-11-14 09:30:00", "opened_at_utc": "2026-11-14 09:30:00",
@@ -185,15 +185,15 @@ def test_the_trades_file_has_one_row_per_trade_of_either_book():
         "closed_at_utc": "2026-11-14 11:30:00", "exit_price": "2100", "exit_fee": "0.01512",
         "exit_reason": "tp", "pnl": "1.17048",
     }
-    assert (second["book"], second["status"], second["signal_id"], second["limit_price"]) == (
-        "baseline", "pending", "", "1950")
+    assert (second["book"], second["auto"], second["status"], second["signal_id"], second["limit_price"]) == (
+        "baseline", "no", "pending", "", "1950")
     assert (second["fill_price"], second["closed_at_utc"], second["exit_reason"], second["pnl"]) == ("", "", "", "")
 
 
 def test_an_empty_export_is_still_a_file_with_its_header():
     assert signals_csv([]).splitlines() == [
         "signal_id,source,channel_id,message_id,posted_at_utc,detected_at_utc,late,pair,direction,"
-        "pair_inferred,direction_inferred,entry_kind,entry_price,entry_low,entry_high,take_profits,"
+        "pair_inferred,direction_inferred,direction_from_sell,entry_kind,entry_price,entry_low,entry_high,take_profits,"
         "stop_loss,leverage,amount,post_price,baseline,best_24h,worst_24h,best_24h_pct,worst_24h_pct,"
         "best_72h,worst_72h,best_72h_pct,worst_72h_pct,text"]
     assert len(trades_csv([]).splitlines()) == 1

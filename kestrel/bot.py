@@ -12,9 +12,12 @@ The life of a card:
     approve     the guards run again at that moment, then the broker opens the trade
     reject      the card is closed
     expire      a card not answered within CARD_TTL_MIN is closed and can never execute
+    auto        a night card that nobody touched for AUTO_TIMEOUT_SEC is placed
+                by night auto mode, if every guard passes (see `auto.py`)
 
 Nothing in this file decides whether a trade is sound. `risk.assess` does
-that, each time a card is drawn and once more at the moment of Approve.
+that, each time a card is drawn and once more at the moment of Approve or of
+an auto-execution. Which cards may auto-execute is decided in `auto.py`.
 The words and the layout of a card are in `cards.py`.
 """
 
@@ -44,6 +47,7 @@ from aiogram.types import (
     ReplyParameters,
 )
 
+from .auto import Timers, held_note, hold_reasons, in_window, window_opened, window_text
 from .brokers.base import Broker, BrokerError
 from .cards import (
     FIELDS,
@@ -70,6 +74,7 @@ from .models import (
     SignalRecord,
     Trade,
     TradeStatus,
+    plain,
     signed,
     usdt,
 )
@@ -89,9 +94,14 @@ ALERT_LIMIT = 200   # Telegram's limit for the text of a pop-up
 
 TRADE_EXAMPLE = "AKE long entry cmp tp 0.4 sl 0.002 lev 5 amt 10"
 
-# Night auto mode is Milestone 5. Until then the switch can be set, and the
-# bot says plainly that it does nothing yet.
-AUTO_NOT_BUILT = "Night auto-execution is not built yet (Milestone 5), so every card still waits for Approve."
+# What a night card says when its countdown was stopped.
+STOPPED_BY_TAP = "🌙 You tapped this card, so it will not auto-execute. It waits for your answer."
+STOPPED_BY_EDIT = "🌙 The channel edited this post, so the card will not auto-execute. It waits for your answer."
+STOPPED_BY_RESTART = ("🌙 The bot restarted while this card was counting down, so it will not auto-execute. "
+                      "It waits for your answer.")
+STOPPED_BY_SWITCH = "🌙 Auto mode was switched off, so this card will not auto-execute. It waits for your answer."
+STOPPED_BY_LOSS = ("🌙 Auto mode switched itself off (DAILY_LOSS_LIMIT_USDT), so this card will not "
+                   "auto-execute. It waits for your answer.")
 
 # The command menu Telegram shows when the owner types "/".
 MENU = [
@@ -227,6 +237,7 @@ class ControlBot:
         # card ID -> the warnings the owner was shown on the first tap of Approve, and when.
         self._warned: dict[int, tuple[frozenset[str], datetime]] = {}
         self._sweeper: asyncio.Task | None = None
+        self._timers = Timers()            # the countdowns of night cards
         broker.listeners.append(self.on_trade)
         self._register()
 
@@ -287,6 +298,9 @@ class ControlBot:
         await self.bot.delete_webhook(drop_pending_updates=True)
         await self.bot.set_my_commands([BotCommand(command=name, description=text) for name, text in MENU])
         await self.expire_cards()
+        # A countdown is never resumed after a restart: the card waits for Approve.
+        async with self._lock:
+            stopped = await self._stop_countdowns(STOPPED_BY_RESTART)
         self._sweeper = asyncio.create_task(self._sweep(), name="card-expiry")
 
         positions = await self.broker.positions()
@@ -296,8 +310,14 @@ class ControlBot:
             f"Open positions and orders: {len(positions)}. Cards waiting: {len(waiting)}.",
             "Anything you sent while it was off was not acted on.",
         ]
+        if stopped:
+            lines.append(f"{stopped} night card(s) were counting down when the bot stopped. "
+                         "They will not auto-execute; they wait for Approve.")
         if await self.store.is_paused():
             lines.append("Trading is paused. Send /resume to allow executions.")
+        settings = self.store.settings
+        if settings["AUTO_ENABLED"]:
+            lines.append(f"🌙 Night auto mode is on: {window_text(settings)}.")
         try:
             await self.say("\n".join(lines))
         except AiogramError as error:
@@ -305,6 +325,7 @@ class ControlBot:
         self.started.set()
 
     async def stop(self) -> None:
+        await self._timers.cancel_all()
         if self._sweeper is not None:
             self._sweeper.cancel()
             try:
@@ -384,26 +405,55 @@ class ControlBot:
                     price = reference   # it is the live price: no need to ask Bitunix twice
             except MarketError:
                 pass   # not listed, or Bitunix is unreachable: the card will say so
-        ttl = timedelta(minutes=self.store.settings["CARD_TTL_MIN"])
+        settings = self.store.settings
+        ttl = timedelta(minutes=settings["CARD_TTL_MIN"])
+        # Night auto mode: a channel card inside the window counts down, unless something holds it back.
+        night = record.source == "channel" and settings["AUTO_ENABLED"] and in_window(now, settings)
+        held = hold_reasons(record) if night else []
         card = await self.store.add_card(Card(
             id=0, signal_id=record.id, status=CardStatus.WAITING,
             created_at=now, expires_at=now + ttl, reference=reference,
+            night=night and not held, auto_note=held_note(held) if held else "",
         ))
         look = await self._look(card, record, price=price)
-        return await self._show(look, reply_to=reply_to)
+        if card.night:
+            look = await self._night_look(look)
+        card = await self._show(look, reply_to=reply_to)
+        if card.auto_at is not None:
+            self._timers.start(card.id, (card.auto_at - self._now()).total_seconds(), self._timer_ran_out)
+            log.info("Card %d counts down to auto-execute at %s", card.id, card.auto_at.isoformat())
+        return card
+
+    async def _night_look(self, look: _Look) -> _Look:
+        """A night card, just assessed: start its countdown, or say why it waits for Approve."""
+        card, result = look.card, look.result
+        if result is not None and any(finding.code == "not_tradable" for finding in result.findings):
+            return look   # it can never be placed; the card already says why
+        held = hold_reasons(look.record, result, card.edits)
+        if held:
+            # It waits like a daytime card, so it plans with the daytime amount. Drawn again for that.
+            card = replace(card, night=False, auto_note=held_note(held))
+            return await self._look(card, look.record, price=result.price if result else None)
+        seconds = self.store.settings["AUTO_TIMEOUT_SEC"]
+        return replace(look, card=replace(card, auto_at=self._now() + timedelta(seconds=seconds)))
 
     async def _look(self, card: Card, record: SignalRecord | None = None, *,
-                    price: Decimal | None = None) -> _Look:
-        """Assess a card's signal as things stand right now, and draw the card's body."""
+                    price: Decimal | None = None, auto: bool = False) -> _Look:
+        """Assess a card's signal as things stand right now, and draw the card's body.
+
+        `auto` adds the guards that only bind auto mode, for an auto-execution.
+        """
         record = record or await self.store.get_signal(card.signal_id)
         settings = self.store.settings
         result, base, problem = None, "", ""
         try:
-            account = await load_account(self.broker, self.store, now=self._now())
+            now = self._now()
+            tonight = await self.store.count_auto_executed(window_opened(now, settings)) if auto else 0
+            account = await load_account(self.broker, self.store, auto_trades_tonight=tonight, now=now)
             result = await assess(
                 record.signal, settings=settings, market=self.market, account=account,
                 edits=card.edits, reference=card.reference, price=price,
-                manual=record.source == "manual",
+                manual=record.source == "manual", night=card.night, auto=auto,
             )
             base = await self._base(record.signal.pair)
         except MarketError as error:
@@ -459,7 +509,8 @@ class ControlBot:
 
     async def _close(self, card: Card, status: CardStatus, when: datetime, **changes) -> Card:
         """Mark a card executed, rejected or expired, and take its buttons away."""
-        card = replace(card, status=status, closed_at=when, **changes)
+        card = replace(card, status=status, closed_at=when, auto_at=None, **changes)
+        self._timers.cancel(card.id)
         await self.store.save_card(card)
         log.info("Card %d is now %s", card.id, status.value)
         self._warned.pop(card.id, None)
@@ -507,10 +558,49 @@ class ControlBot:
                     continue
                 if new_reference:
                     card = replace(card, reference=reference)
+                if card.auto_at is not None:   # the owner has not seen the new values: no auto-execution
+                    card = self._stopped(card, STOPPED_BY_EDIT)
                 self._warned.pop(card.id, None)   # the plan changed, so an earlier warning no longer covers it
                 card = await self._show(await self._look(card))
                 await self.reply_to_card(card, "The channel edited this post. The card above now shows the new values.")
                 log.info("Card %d redrawn after the post was edited", card.id)
+                count += 1
+        return count
+
+    async def stop_countdown(self, signal_id: int) -> int:
+        """The channel edited the post into something that is no longer a signal: stop its cards' countdowns.
+
+        Returns how many were stopped.
+        """
+        count = 0
+        async with self._lock:
+            for card in await self.store.cards_for_signal(signal_id):
+                card = await self._waiting_card(card.id)
+                if card is not None and card.auto_at is not None:
+                    await self._save_and_redraw(self._stopped(card, STOPPED_BY_EDIT))
+                    count += 1
+        return count
+
+    def _stopped(self, card: Card, note: str) -> Card:
+        """The card with its countdown stopped, and a note saying why. It still has to be saved."""
+        self._timers.cancel(card.id)
+        log.info("Card %d will not auto-execute: %s", card.id, note)
+        return replace(card, auto_at=None, auto_note=note)
+
+    async def _save_and_redraw(self, card: Card) -> None:
+        """Save a card and redraw it from its saved body, without fetching new prices."""
+        await self.store.save_card(card)
+        if card.message_id is not None:
+            await self._redraw(card, card_buttons(card, None, warned=card.id in self._warned))
+
+    async def _stop_countdowns(self, note: str) -> int:
+        """Stop every countdown that runs. The caller holds the lock. Returns how many were stopped."""
+        count = 0
+        for card in await self.store.waiting_cards():
+            if card.auto_at is not None:
+                await self._save_and_redraw(self._stopped(card, note))
+                await self.store.log_event("auto_stopped", note, signal_id=card.signal_id,
+                                           data={"card_id": card.id})
                 count += 1
         return count
 
@@ -534,6 +624,11 @@ class ControlBot:
         card_id, _, field = rest.partition(":")
         async with self._lock:
             card = await self._waiting_card(int(card_id)) if card_id.isdigit() else None
+            counting = card is not None and card.auto_at is not None and action in ("approve", "reject", "edit")
+            if counting:
+                # Any tap stops the countdown for good. The card then behaves like a daytime card.
+                card = self._stopped(card, STOPPED_BY_TAP)
+                await self.store.save_card(card)
             if card is None:
                 await self._answer(query, "This card is closed.", alert=True)
             elif action == "approve":
@@ -544,7 +639,11 @@ class ControlBot:
                                            signal_id=card.signal_id, data={"card_id": card.id})
                 await self._answer(query, "Rejected.")
             elif action == "edit" and field in FIELDS:
-                await self.store.save_card(self._extended(card))
+                card = self._extended(card)
+                if counting:   # the countdown line must go now, not only when the new value comes
+                    await self._save_and_redraw(card)
+                else:
+                    await self.store.save_card(card)
                 self._question = _EditQuestion(card.id, field)
                 await self._answer(query)
                 pair = (await self.store.get_signal(card.signal_id)).signal.pair
@@ -603,6 +702,108 @@ class ControlBot:
         warnings = {finding.code for finding in result.findings if finding.severity is Severity.CONFIRM}
         return warnings <= shown and now - when <= CONFIRM_WINDOW
 
+    # ----------------------------------------------------------------------
+    # Night auto mode: a countdown that ran out
+    # ----------------------------------------------------------------------
+
+    async def fire_due(self) -> int:
+        """Auto-execute every night card whose countdown has run out. Returns how many were placed.
+
+        The timers call this. Each card is read afresh, so a countdown that a
+        tap or /auto off stopped a moment ago does not fire.
+        """
+        placed = 0
+        async with self._lock:
+            for waiting in await self.store.waiting_cards():
+                card = await self._waiting_card(waiting.id)
+                if card is not None and card.auto_at is not None and self._now() >= card.auto_at:
+                    placed += await self._auto_execute(card)
+        return placed
+
+    async def _timer_ran_out(self) -> None:
+        """What a countdown calls when it ends. A failure is told to the owner, never left silent."""
+        try:
+            await self.fire_due()
+        except Exception:
+            log.exception("Auto-executing a night card failed")
+            try:
+                await self.say("⚠️ Auto-executing a night card failed. The details are in logs/kestrel.log. "
+                               "Check /positions, then the card.")
+            except AiogramError:
+                pass
+
+    async def _auto_execute(self, card: Card) -> int:
+        """Place a night card nobody touched, if every guard passes. Returns 1 if it was placed, else 0."""
+        fired = self._now()
+        card = replace(card, auto_at=None)
+        reason, loss_limit = "", False
+        if not self.store.settings["AUTO_ENABLED"]:
+            look, reason = await self._look(card), "auto mode is off"
+        else:
+            look = await self._look(card, auto=True)
+            result = look.result
+            held = hold_reasons(look.record, result, card.edits)
+            if result is None:
+                reason = "Bitunix could not be reached"
+            elif held:
+                reason = "; ".join(held)
+            else:
+                stops = result.blocking(auto=True)
+                loss_limit = any(finding.code == "daily_loss" for finding in stops)
+                if stops:
+                    reason = stops[0].message.rstrip(".")
+                elif result.plan is None:
+                    reason = "there is no plan"
+        trade = None
+        if not reason:
+            try:
+                trade = await self.broker.open(look.result.plan, card.signal_id)
+            except BrokerError as error:
+                reason = f"the order was not placed: {error}"
+
+        if trade is None:
+            log.info("Card %d was not auto-executed: %s", card.id, reason)
+            note = f"🌙 Auto mode did not place this trade: {reason}. The card waits for your answer."
+            await self._show(replace(look, card=replace(look.card, auto_note=note)))
+            await self.store.log_event("auto_skipped", f"Not auto-executed: {reason}",
+                                       signal_id=card.signal_id, data={"card_id": card.id})
+            if loss_limit:
+                await self._switch_off_for_loss()
+            return 0
+
+        card = await self._close(look.card, CardStatus.EXECUTED, self._now(),
+                                 trade_id=trade.id, auto_executed=True)
+        await self.store.log_event("auto_executed", f"Auto-executed {trade.pair} {trade.direction.value}",
+                                   signal_id=card.signal_id, data={"card_id": card.id, "trade_id": trade.id})
+        record = look.record
+        stages = [("posted", record.posted_at), ("detected", record.detected_at), ("card sent", card.sent_at),
+                  ("auto timer ran out", fired), ("order confirmed", card.closed_at)]
+        await self.say("🌙 <b>Night auto mode placed this trade.</b> Nobody tapped the card within "
+                       f"{self.store.settings['AUTO_TIMEOUT_SEC']} s.\n\n"
+                       + opened_text(trade, look.base, self._timezone, stages))
+        return 1
+
+    async def _switch_off_for_loss(self) -> None:
+        """DAILY_LOSS_LIMIT_USDT is reached: auto mode switches off until the owner turns it on again.
+
+        The caller holds the lock.
+        """
+        settings = self.store.settings
+        if not settings["AUTO_ENABLED"]:
+            return
+        await self.store.set_setting("AUTO_ENABLED", "false")
+        account = await load_account(self.broker, self.store, now=self._now())
+        await self.store.log_event("auto_off", "Auto mode switched off: DAILY_LOSS_LIMIT_USDT reached",
+                                   data={"loss_today": str(account.loss_today)})
+        log.warning("Auto mode switched off: today's loss %s reached DAILY_LOSS_LIMIT_USDT", account.loss_today)
+        stopped = await self._stop_countdowns(STOPPED_BY_LOSS)
+        lines = [f"🌙 <b>Auto mode switched itself off.</b> Today's loss is {usdt(account.loss_today)}, and "
+                 f"DAILY_LOSS_LIMIT_USDT is {plain(settings['DAILY_LOSS_LIMIT_USDT'])} USDT.",
+                 "Every card now waits for Approve. Send /auto on to turn auto mode back on."]
+        if stopped:
+            lines.append(f"{stopped} card(s) stopped counting down.")
+        await self.say("\n".join(lines))
+
     async def _take_edit(self, question: _EditQuestion, text: str) -> None:
         """The owner's answer to an edit button: check it, save it, redraw the card."""
         card = await self._waiting_card(question.card_id)
@@ -650,6 +851,18 @@ class ControlBot:
         else:
             text = cancelled_text(trade)
         await self.say(text)
+        if trade.status is TradeStatus.CLOSED and trade.pnl is not None and trade.pnl < 0:
+            await self._check_loss_limit()
+
+    async def _check_loss_limit(self) -> None:
+        """After a losing trade: switch auto mode off if today's loss has reached DAILY_LOSS_LIMIT_USDT."""
+        settings = self.store.settings
+        if not settings["AUTO_ENABLED"]:
+            return
+        account = await load_account(self.broker, self.store, now=self._now())
+        if account.loss_today >= settings["DAILY_LOSS_LIMIT_USDT"]:
+            async with self._lock:
+                await self._switch_off_for_loss()
 
     # ----------------------------------------------------------------------
     # Manual trades
@@ -754,7 +967,8 @@ class ControlBot:
         await self.say("\n".join([
             f"<b>Kestrel is running in {mode} mode.</b> {real}",
             "",
-            "I send a card for every signal. Nothing is traded until you tap Approve on it.",
+            "I send a card for every signal. Nothing is traded until you tap Approve on it, "
+            "except by night auto mode when you have switched it on (/auto).",
             "",
             "<b>Make a card yourself</b>",
             f"/trade {TRADE_EXAMPLE}",
@@ -778,7 +992,7 @@ class ControlBot:
         pairs = ", ".join(trade.pair for trade in positions)
         today = await self.store.realised_pnl(
             Book.OWNER, mode=mode, since=day_start(self._now(), self._timezone))
-        auto = "on. " + AUTO_NOT_BUILT if settings["AUTO_ENABLED"] else "off"
+        auto = await self._auto_state()
         await self.say("\n".join([
             f"<b>Mode: {mode.upper()}</b>" + (" (no real orders)" if mode == "paper" else ""),
             ("Trading: <b>PAUSED</b>. Nothing executes until /resume."
@@ -792,6 +1006,18 @@ class ControlBot:
             f"Free balance: {usdt(await self.broker.balance())}",
             f"Result today: {signed(today)}",
         ]))
+
+    async def _auto_state(self) -> str:
+        """One line for /status: is auto mode on, is it night now, and how much of tonight's room is used."""
+        settings = self.store.settings
+        if not settings["AUTO_ENABLED"]:
+            return "off"
+        now = self._now()
+        inside = "inside it now" if in_window(now, settings) else "outside it now"
+        tonight = await self.store.count_auto_executed(window_opened(now, settings))
+        counting = sum(1 for card in await self.store.waiting_cards() if card.auto_at is not None)
+        return (f"on, window {window_text(settings)}, {inside}. Auto trades tonight: {tonight} of "
+                f"{settings['MAX_AUTO_TRADES_PER_NIGHT']}. Cards counting down: {counting}")
 
     async def _cmd_settings(self, message: Message) -> None:
         changed = self.store.changed_settings()
@@ -826,6 +1052,10 @@ class ControlBot:
             return
         await self.store.log_event("setting_changed", f"{key} set to {setting_text(value)}")
         lines = [f"<code>{key}</code> is now {escape(setting_text(value))}."]
+        if key == "AUTO_ENABLED" and value is False:
+            async with self._lock:
+                if stopped := await self._stop_countdowns(STOPPED_BY_SWITCH):
+                    lines.append(f"{stopped} card(s) stopped counting down.")
         lines += [f"⚠️ {escape(problem)}" for problem in check_settings(self.store.settings)]
         await self.say("\n".join(lines))
 
@@ -837,8 +1067,38 @@ class ControlBot:
             return
         await self.store.set_setting("AUTO_ENABLED", choice)
         await self.store.log_event("setting_changed", f"AUTO_ENABLED set to {choice}")
-        await self.say(f"Auto mode is switched on. {AUTO_NOT_BUILT}" if choice == "on"
-                       else "Auto mode is switched off.")
+        if choice == "off":
+            async with self._lock:
+                stopped = await self._stop_countdowns(STOPPED_BY_SWITCH)
+            await self.say("Auto mode is switched off. Every card waits for Approve."
+                           + (f" {stopped} card(s) stopped counting down." if stopped else ""))
+            return
+        await self.say(await self._auto_on_text())
+
+    async def _auto_on_text(self) -> str:
+        """What /auto on answers: the settings auto mode will use, so the owner can check them."""
+        settings = self.store.settings
+        now = self._now()
+        lines = [
+            "🌙 <b>Auto mode is switched on.</b>",
+            f"Window: {window_text(settings)}. " + ("It is inside the window now." if in_window(now, settings)
+                                                     else "It is outside the window now."),
+            f"A channel card that arrives in the window is placed after {settings['AUTO_TIMEOUT_SEC']} s "
+            f"if you do not tap it, with {plain(settings['NIGHT_AMOUNT_USDT'])} USDT (NIGHT_AMOUNT_USDT), "
+            "and only if every guard passes. Any tap stops the countdown.",
+            f"At most {settings['MAX_AUTO_TRADES_PER_NIGHT']} auto trades per night (MAX_AUTO_TRADES_PER_NIGHT). "
+            "Auto mode switches itself off when today's loss reaches "
+            f"{plain(settings['DAILY_LOSS_LIMIT_USDT'])} USDT (DAILY_LOSS_LIMIT_USDT).",
+            "Never auto-executed: manual cards, LATE cards, an inferred pair or direction, a signal whose own SL "
+            'was on the wrong side of the entry, and a "sell" with no TP and no SL.',
+        ]
+        account = await load_account(self.broker, self.store, now=now)
+        if account.loss_today >= settings["DAILY_LOSS_LIMIT_USDT"]:
+            lines.append(f"⚠️ Today's loss ({usdt(account.loss_today)}) has already reached the limit, so auto "
+                         "trades are refused until midnight, and the first one refused switches auto mode off again.")
+        lines += [f"⚠️ {escape(problem)}" for problem in check_settings(settings)]
+        lines.append("/settings shows every setting. /auto off switches it off.")
+        return "\n".join(lines)
 
     async def _cmd_pause(self, message: Message) -> None:
         await self.store.set_paused(True)
@@ -893,7 +1153,7 @@ class ControlBot:
         files = [
             (f"kestrel_signals_{stamp}.csv", signals_csv(signals, await self.store.price_ranges()),
              f"Signals: {len(signals)}"),
-            (f"kestrel_trades_{stamp}.csv", trades_csv(trades),
+            (f"kestrel_trades_{stamp}.csv", trades_csv(trades, await self.store.auto_trade_ids()),
              f"Trades of both books: {len(trades)}. The signal_id column links to the signals file."),
         ]
         for name, text, caption in files:

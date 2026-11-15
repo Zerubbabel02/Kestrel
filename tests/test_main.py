@@ -182,7 +182,7 @@ def test_check_reports_bitunix_and_the_settings(run):
     assert code == 0
     assert "No clashes between the settings." in output
     assert "reachable, 6 USDT pairs listed" in output          # the six recorded in the fixtures
-    assert "schema version 5" in output
+    assert "schema version 6" in output
     assert "Listener: off, it needs TG_API_ID, TG_API_HASH, CHANNEL in .env" in output
     assert "Control bot: cannot start yet, needs TG_BOT_TOKEN and OWNER_ID" in output
 

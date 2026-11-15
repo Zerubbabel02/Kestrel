@@ -1,6 +1,6 @@
 """Entry point. Run with:  python -m kestrel <command>
 
-Commands so far (Milestones 1 to 4):
+Commands so far (Milestones 1 to 5):
 
     run            Start the bot: the listener that reads the channel, the
                    control bot in Telegram, the paper broker and the signal
@@ -138,6 +138,8 @@ def describe(signal: Signal) -> str:
     text = "\n".join(f"  {name:<10} {value}" for name, value in rows.items())
     if signal.is_inferred:
         text += "\n  Inferred signals never auto-execute. They always wait for Approve."
+    if signal.may_mean_close:
+        text += '\n  A "sell" with no TP and no SL may mean "close the trade". At night it waits for Approve.'
     return text
 
 

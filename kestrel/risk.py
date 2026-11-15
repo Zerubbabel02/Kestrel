@@ -51,6 +51,10 @@ from .models import (
 HUNDRED = Decimal(100)
 MICRO_USDT = Decimal("0.000001")   # money is kept to six decimal places
 TYPICAL_MMR = Decimal("0.015")     # maintenance margin rate of a small coin's first tier on Bitunix
+# `Change.code` of a signal's stop loss or take profit that sat on the wrong
+# side of the entry. A night card whose own SL was replaced for this reason
+# waits for Approve: the post is probably bad or its number misread (auto.py).
+WRONG_SIDE = "wrong_side"
 
 
 # --------------------------------------------------------------------------
@@ -260,21 +264,22 @@ def build_plan(
         given, source = edits.stop_loss, Source.EDITED
     else:
         given, source = signal.stop_loss, Source.SIGNAL
-    problem = ""
+    problem, code = "", ""
     if given is not None:
         distance = (entry - given) * sign / entry
         if distance <= 0 and source is Source.SIGNAL and (posted_entry - given) * sign > 0:
             # It was a proper stop when the post went out, and the price has gone through it since.
-            problem = "the price has already passed it"
+            problem, code = "the price has already passed it", "passed"
             refuse("stopped_out", f"The price ({plain(price)}) has already passed the signal's "
                                   f"stop loss ({plain(given)}). This call is over.")
         elif distance <= 0:
-            problem = "it is on the wrong side of the entry"
+            problem, code = "it is on the wrong side of the entry", WRONG_SIDE
         elif distance >= liq_distance:
-            problem = f"it is at or beyond the estimated liquidation price ({liquidation_text})"
+            problem, code = f"it is at or beyond the estimated liquidation price ({liquidation_text})", "liquidation"
         elif distance > safe_distance:
             problem = (f"it is inside the {plain(settings['LIQ_BUFFER_PCT'])}% safety buffer "
                        f"before the estimated liquidation price ({liquidation_text})")
+            code = "buffer"
     if given is None or problem:
         distance = pct_to_distance(settings["DEFAULT_SL_PCT"], leverage, basis)
         if distance > safe_distance > 0:
@@ -285,7 +290,7 @@ def build_plan(
         stop_loss = _toward(entry * (1 - sign * distance), entry, rules.price_step)
         sources["sl"] = Source.DEFAULT
         if given is not None:
-            changes.append(Change("sl", given, stop_loss, problem))
+            changes.append(Change("sl", given, stop_loss, problem, code))
     else:
         stop_loss, sources["sl"] = _toward(given, entry, rules.price_step), source
 
@@ -297,25 +302,25 @@ def build_plan(
         source = Source.SIGNAL
     else:
         given, source = None, Source.DEFAULT
-    problem = ""
+    problem, code = "", ""
     if given is not None:
         distance = (given - entry) * sign / entry
         max_tp = settings["MAX_TP_PCT"]
         if distance <= 0 and source is Source.SIGNAL and (given - posted_entry) * sign > 0:
             # The target was ahead of the price when the post went out, and has been reached since.
-            problem = "the price has already reached it"
+            problem, code = "the price has already reached it", "reached"
             findings.append(Finding(
                 "tp_reached", Severity.CONFIRM,
                 f"The price ({plain(price)}) has already reached the signal's take profit "
                 f"({plain(given)}). The move may be over."))
         elif distance <= 0:
-            problem = "it is on the wrong side of the entry"
+            problem, code = "it is on the wrong side of the entry", WRONG_SIDE
         elif source is Source.SIGNAL and max_tp > 0:   # a TP the owner typed is the owner's call
             away = distance_to_pct(distance, leverage, basis)
             if away > max_tp:
                 measure = (f"reaching it would be a {_pct_text(away)}% gain on the amount"
                            if basis == "margin" else f"it is {_pct_text(away)}% away from the entry")
-                problem = f"{measure}, and MAX_TP_PCT allows {plain(max_tp)}%"
+                problem, code = f"{measure}, and MAX_TP_PCT allows {plain(max_tp)}%", "max_tp"
     if given is None or problem:
         distance = pct_to_distance(settings["DEFAULT_TP_PCT"], leverage, basis)
         target = entry * (1 + sign * distance)
@@ -326,7 +331,7 @@ def build_plan(
         take_profit = _toward(target, entry, rules.price_step)
         sources["tp"] = Source.DEFAULT
         if given is not None:
-            changes.append(Change("tp", given, take_profit, problem))
+            changes.append(Change("tp", given, take_profit, problem, code))
     else:
         take_profit, sources["tp"] = _toward(given, entry, rules.price_step), source
 
@@ -408,6 +413,14 @@ def check_settings(settings: Mapping[str, Any], mmr: Decimal = TYPICAL_MMR) -> l
     if 0 < max_tp < settings["DEFAULT_TP_PCT"]:
         problems.append(f"DEFAULT_TP_PCT ({plain(settings['DEFAULT_TP_PCT'])}%) is above MAX_TP_PCT "
                         f"({plain(max_tp)}%).")
+
+    # Night auto mode.
+    if settings["AUTO_WINDOW_START"] == settings["AUTO_WINDOW_END"]:
+        problems.append("AUTO_WINDOW_START and AUTO_WINDOW_END are the same time, so the night window is "
+                        "empty and auto mode never places a trade.")
+    if settings["AUTO_TIMEOUT_SEC"] >= settings["CARD_TTL_MIN"] * 60:
+        problems.append(f"AUTO_TIMEOUT_SEC ({settings['AUTO_TIMEOUT_SEC']} s) is not shorter than CARD_TTL_MIN "
+                        f"({settings['CARD_TTL_MIN']} min), so a night card expires before it can auto-execute.")
     return problems
 
 

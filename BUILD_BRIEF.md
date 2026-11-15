@@ -221,6 +221,9 @@ Both rules judge the signal's values only. A stop loss or take profit the owner 
 - If a guard fails, no trade is placed and the card shows the reason.
 - `LATE` cards and manual cards never auto-execute.
 - **Inferred cards never auto-execute** (`DIRECTION INFERRED` or `PAIR INFERRED`, section 3). Inside the night window they are sent without the auto-execute note and no timer is started. They wait for Approve like a daytime card. In code, check `Signal.is_inferred`.
+- Two more kinds of card wait for Approve at night, like an inferred card. (Added by the owner for Milestone 5.)
+  - **The signal's own SL was replaced because it sat on the wrong side of the entry** (section 6). It is probably a bad post or a misread number. An SL replaced for being at or beyond the liquidation price does not hold the card back.
+  - **The direction comes from the word "sell", and the post has no TP and no SL.** It may mean "close the trade", not "open a short".
 - Auto mode is **off by default**. Commands: `/auto on`, `/auto off`.
 - The server clock will be UTC. Always evaluate the window in `TIMEZONE`.
 

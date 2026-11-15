@@ -427,7 +427,7 @@ async def test_a_version_3_database_gets_the_cards_table(tmp_path):
     old.close()
 
     async with await Store.open(path) as store:
-        assert await store.schema_version() == len(MIGRATIONS) == 5
+        assert await store.schema_version() == len(MIGRATIONS) == 6
         assert (await store.get_signal(1)).signal == Signal("AKEUSDT", Direction.LONG)   # nothing lost
         card = await store.add_card(Card(id=0, signal_id=1, status=CardStatus.WAITING,
                                          created_at=POSTED, expires_at=POSTED + timedelta(minutes=30)))
@@ -446,7 +446,7 @@ async def test_a_version_4_database_gets_the_signal_ledger(tmp_path):
     old.close()
 
     async with await Store.open(path) as store:
-        assert await store.schema_version() == 5
+        assert await store.schema_version() == 6
         record = await store.get_signal(1)
         assert (record.signal, record.post_price, record.baseline) == (Signal("AKEUSDT", Direction.LONG), None, None)
         assert await store.price_ranges() == {}
