@@ -22,7 +22,7 @@ Milestone 7 adds what is needed to run the bot on a Linux server: a systemd serv
 | 4 | Listener | Done |
 | 5 | Night auto mode | Done |
 | 6 | Live broker (only when the owner asks) | Next, when asked |
-| 7 | Deployment | Built; the move to the server is in [DEPLOY.md](DEPLOY.md) |
+| 7 | Deployment | Done: running on the AWS server since 15 Nov 2026 ([DEPLOY.md](DEPLOY.md)) |
 
 ## Setup
 

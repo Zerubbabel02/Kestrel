@@ -16,16 +16,16 @@ Words used below:
 
 Your account is on AWS's Free plan: USD 100 of credit, no card on file. The plan ends on **15 May 2027**, or earlier if the credit runs out. Then **AWS closes the account**: the server stops, and with it the bot. AWS keeps the data for 90 days. Upgrading to the Paid plan within those 90 days gets it all back. After that, everything is deleted.
 
-The server draws on the credit every hour it exists. At London prices (November 2026, from price lists outside AWS, so treat them as estimates):
+The server draws on the credit every hour it exists. At Stockholm prices (November 2026, from price lists outside AWS, so treat them as estimates):
 
 | What | Price | A month |
 |---|---|---|
-| t4g.micro instance (2 vCPU, 1 GB of memory) | about $0.0094 an hour | about $6.90 |
+| t4g.micro instance (2 vCPU, 1 GB of memory) | about $0.0086 an hour | about $6.30 |
 | Its public IPv4 address | $0.005 an hour | about $3.65 |
-| 8 GB disk (gp3) | about $0.09 per GB a month | about $0.75 |
-| **Together** | | **about $11.30** |
+| 8 GB disk (gp3) | about $0.08 per GB a month | about $0.70 |
+| **Together** | | **about $10.65** |
 
-Six months come to about $68, which leaves about $30 of the $100 spare. The real balance is in the console: **Billing and Cost Management → Credits**. The console's home page also shows the days left on the plan. Look every two weeks or so. The console home also lists a few activities that each add credit, up to $100 more. Launching an EC2 instance is one of them, so step 3 may already earn some.
+Six months come to about $64, which leaves about $35 of the $100 spare. The real balance is in the console: **Billing and Cost Management → Credits**. The console's home page also shows the days left on the plan. Look every two weeks or so. The console home also lists a few activities that each add credit, up to $100 more. Launching an EC2 instance is one of them, so step 3 may already earn some.
 
 ### ⚠️ What uses up the credit faster
 
@@ -41,11 +41,11 @@ When the credit is gone, the account closes, even before 15 May. Avoid these:
 
 Stopping the instance saves the instance's and the address's share, but not the disk's. **Terminate** deletes the instance and its disk for good, along with the database on it. Only terminate after the database is safely copied off.
 
-## 1. Choose the London region
+## 1. Choose the Stockholm region
 
-Sign in at <https://console.aws.amazon.com>. In the region menu at the top right, choose **Europe (London) eu-west-2**. Everything below happens in that region. Check the menu each time you open the console. AWS sometimes opens a different region, and the instance is not listed there.
+Sign in at <https://console.aws.amazon.com>. In the region menu at the top right, choose **Europe (Stockholm) eu-north-1**. It is the only European region this account's Free plan offers; London was the first choice, but it was not available. Everything below happens in that region. Check the menu each time you open the console. AWS sometimes opens a different region, and the instance is not listed there.
 
-London is chosen because Bitunix does not serve the United States and several other countries, so the server must not be in one of them. Before live trading, check on Bitunix's site that it serves the UK on that day.
+The server must be in a country Bitunix serves. Bitunix does not serve the United States, Canada, Singapore, the UAE, Hong Kong and several others. Sweden was not on the lists of restricted countries found in November 2026, but those lists came from sites other than Bitunix's own. Before live trading, check Bitunix's own list of restricted regions to see whether it serves Sweden on that day.
 
 ## 2. Create the key pair
 
@@ -67,7 +67,7 @@ London is chosen because Bitunix does not serve the United States and several ot
 **EC2 → Instances → Launch instances.** Set these, and leave everything else as it is:
 
 1. **Name:** `kestrel`.
-2. **Application and OS Images:** **Ubuntu**, then **Ubuntu Server 24.04 LTS**. Under it, set **Architecture** to **64-bit (Arm)**. The t4g instance runs on Arm chips. The libraries Kestrel uses all exist for Arm.
+2. **Application and OS Images:** **Ubuntu**, then **Ubuntu Server 26.04 LTS**. Under it, set **Architecture** to **64-bit (Arm)**. The t4g instance runs on Arm chips. The libraries Kestrel uses all exist for Arm. 24.04 LTS works too, if the console offers it. 26.04 brings Python 3.14, and all the tests pass on it.
 3. **Instance type:** **t4g.micro**. It is the smallest type the Free plan allows, together with t3.micro. If the console does not offer t4g.micro, set the architecture back to **64-bit (x86)** and choose **t3.micro** instead. It costs about $1.70 a month more.
 4. **Key pair (login):** `kestrel`.
 5. **Network settings.** Keep the default network and **Auto-assign public IP: Enable**. Under **Firewall (security groups)**:
@@ -76,7 +76,7 @@ London is chosen because Bitunix does not serve the United States and several ot
    - leave **Allow HTTPS traffic from the internet** and **Allow HTTP traffic from the internet** unticked
 
    This opens port 22 (SSH) and nothing else. "Anywhere" is chosen because your home internet address changes often: with "My IP", SSH would stop working after every change. It is safe enough because the server accepts only your key, never a password. Without `kestrel.pem` nobody gets in, so keep that file safe. The bot itself needs no open ports, because it only connects out, to Telegram and Bitunix. Outgoing connections are allowed by default; leave that as it is.
-6. **Configure storage:** keep **1 × 8 GiB gp3**. Kestrel uses about 3 GB of it.
+6. **Configure storage:** keep **1 × 8 GiB gp3**. After `setup.sh`, 2.4 GB of it is in use, Ubuntu included.
 7. **Advanced details** (click to open):
    - **Termination protection:** **Enable**. A slip of the mouse then cannot delete the server.
    - **Credit specification:** **Standard**, not Unlimited (see the warning above).
@@ -136,7 +136,7 @@ bash deploy/setup.sh
 
 This installs Python, makes the virtual environment, installs the libraries and installs the service. It does **not** start the bot. It takes a few minutes. You can run it again at any time.
 
-To run the tests on Linux too (optional, a minute or two):
+To run the tests on Linux too (optional, a few seconds):
 
 ```bash
 .venv/bin/python -m pytest -q
@@ -260,7 +260,7 @@ The plan ends on **15 May 2027**, or earlier if the credit runs out. Do this by 
 4. **Check the copy** on the laptop: `.venv\Scripts\python -m kestrel check` shows the same number of signals as the server.
 5. **Remove the deploy key** on GitHub (**Settings → Deploy keys**), since the server that held it is going away.
 6. Then choose one:
-   - **Keep the server:** upgrade to the Paid plan in the console (**Billing and Cost Management → Upgrade plan**) before 15 May. At the prices above it costs about $11 a month. AWS then needs a card, and any credit left is used up first. The server and the bot carry on as they are: start the bot again with `sudo systemctl enable --now kestrel`, and skip the rest of this list.
+   - **Keep the server:** upgrade to the Paid plan in the console (**Billing and Cost Management → Upgrade plan**) before 15 May. At the prices above it costs about $10.65 a month. AWS then needs a card, and any credit left is used up first. The server and the bot carry on as they are: start the bot again with `sudo systemctl enable --now kestrel`, and skip the rest of this list.
    - **Go back to the laptop:** `.venv\Scripts\python -m kestrel run`, as before the move.
    - **Another server:** follow this guide again from step 4, with the files from step 3.
 
@@ -271,7 +271,7 @@ The plan ends on **15 May 2027**, or earlier if the credit runs out. Do this by 
 - **"Conflict: terminated by other getUpdates request"** in the journal: a second copy of the bot is running, usually the laptop's. Stop it.
 - **"the saved login no longer works"**: Telegram ended the listener's login. Run `sudo systemctl stop kestrel`, then `.venv/bin/python -m kestrel login`, then `sudo systemctl start kestrel`.
 - **Never run `check` or `login` while the service runs.** They use the same Telegram login as the running bot. Stop the service first.
-- **`ssh kestrel` hangs**: check that the console is set to **Europe (London)** and the instance is **Running**. Check that its public IPv4 address is still the one in `.ssh\config`. Check that the security group's SSH rule still says **Anywhere**: **EC2 → Security Groups**, the group whose name starts with `launch-wizard`, **Inbound rules**.
+- **`ssh kestrel` hangs**: check that the console is set to **Europe (Stockholm)** and the instance is **Running**. Check that its public IPv4 address is still the one in `.ssh\config`. Check that the security group's SSH rule still says **Anywhere**: **EC2 → Security Groups**, the group whose name starts with `launch-wizard`, **Inbound rules**.
 - **"UNPROTECTED PRIVATE KEY FILE"** or **"Permission denied (publickey)"**: run the `icacls` line of step 2 again, and check that `IdentityFile` in `.ssh\config` names `kestrel.pem`.
 
 ## Moving back to the laptop

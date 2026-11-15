@@ -35,7 +35,7 @@ sudo apt-get update -q
 sudo apt-get install -y -q python3 python3-venv python3-pip git
 
 if ! python3 -c 'import sys; sys.exit(sys.version_info < (3, 11))'; then
-    echo "Kestrel needs Python 3.11 or newer; this server has $(python3 --version). Use Ubuntu 24.04."
+    echo "Kestrel needs Python 3.11 or newer; this server has $(python3 --version). Use Ubuntu 24.04 or newer."
     exit 1
 fi
 
