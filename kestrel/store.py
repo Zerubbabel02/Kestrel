@@ -812,3 +812,39 @@ class Store:
             event["data"] = json.loads(event["data"]) if event["data"] else {}
             events.append(event)
         return events
+
+
+# --------------------------------------------------------------------------
+# Backup
+# --------------------------------------------------------------------------
+
+def backup_database(source: Path, target: Path) -> tuple[int, int]:
+    """Copy the database at `source` into the new file `target`, safely.
+
+    It uses SQLite's own backup, which also works while the bot is running:
+    the copy holds everything saved so far, including what still sits in the
+    -wal file, which a plain file copy would miss. `source` is opened read-only,
+    so it is never changed.
+
+    Returns the copy's schema version and its number of signals.
+    """
+    import sqlite3   # only here: the rest of the program talks to SQLite through aiosqlite
+
+    if not source.exists():
+        raise FileNotFoundError(f"there is no database at {source}")
+    if target.exists():
+        raise FileExistsError(f"{target} already exists")
+    target.parent.mkdir(parents=True, exist_ok=True)
+    original = sqlite3.connect(source.resolve().as_uri() + "?mode=ro", uri=True)
+    try:
+        copy = sqlite3.connect(target)
+        try:
+            original.backup(copy)
+            version = copy.execute("PRAGMA user_version").fetchone()[0]
+            tables = {row[0] for row in copy.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
+            signals = copy.execute("SELECT COUNT(*) FROM signals").fetchone()[0] if "signals" in tables else 0
+        finally:
+            copy.close()
+    finally:
+        original.close()
+    return version, signals

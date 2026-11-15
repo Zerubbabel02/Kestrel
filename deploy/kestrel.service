@@ -1,0 +1,54 @@
+# systemd service for Kestrel on the Linux server.
+#
+# Do not copy this file by hand: deploy/setup.sh fills in the two
+# placeholders (the account that runs the bot, and the project folder)
+# and installs it as /etc/systemd/system/kestrel.service.
+#
+# Everyday commands (DEPLOY.md explains them):
+#   sudo systemctl start kestrel      start the bot
+#   sudo systemctl stop kestrel       stop it
+#   sudo systemctl restart kestrel    stop it and start it again
+#   systemctl status kestrel          is it running?
+#   journalctl -u kestrel -f          watch what it prints (Ctrl+C stops watching, not the bot)
+
+[Unit]
+Description=Kestrel Telegram signal bot (paper mode unless switched)
+# Start once the network is up, since the bot needs Telegram and Bitunix.
+Wants=network-online.target
+After=network-online.target
+# Never give up restarting it (the default stops after 5 tries in 10 seconds).
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+User=@USER@
+WorkingDirectory=@DIR@
+ExecStart=@DIR@/.venv/bin/python -m kestrel run
+# Print each line at once, so the journal is never behind.
+Environment=PYTHONUNBUFFERED=1
+
+# Restart after a crash or a lost connection, 10 seconds later.
+Restart=always
+RestartSec=10
+# Exit code 2 means .env must be fixed first (a wrong token, a missing value).
+# Restarting cannot help then, so the service stops and waits for you.
+RestartPreventExitStatus=2
+
+# On "stop", the bot gets SIGTERM and closes in good order: it hangs up on
+# Telegram and saves everything. It is killed if that takes over 30 seconds.
+KillSignal=SIGTERM
+TimeoutStopSec=30
+
+# Files the bot creates (database, logs, backups) are readable by its own user only.
+UMask=0077
+
+# Limits on what the bot may touch: it can write in its own folder and nowhere
+# else, it cannot gain more rights, and it gets a private /tmp.
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=@DIR@
+
+[Install]
+WantedBy=multi-user.target

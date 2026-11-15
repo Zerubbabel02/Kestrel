@@ -1,6 +1,6 @@
 """Entry point. Run with:  python -m kestrel <command>
 
-Commands so far (Milestones 1 to 5):
+Commands so far (Milestones 1 to 7):
 
     run            Start the bot: the listener that reads the channel, the
                    control bot in Telegram, the paper broker and the signal
@@ -13,6 +13,12 @@ Commands so far (Milestones 1 to 5):
                    the parser makes of it.
     plan [FILE]    Read a post and show the trade the bot would plan for it,
                    at live Bitunix prices. Places nothing.
+    backup [FILE]  Make a safe copy of the database, also while the bot runs.
+
+`run` ends with exit code 2 (FIX_FIRST) when .env needs fixing, and 1 when
+Telegram could not be reached. The server's systemd service restarts the bot
+after a 1, and stops after a 2, since trying again cannot help until the owner
+has fixed .env (deploy/kestrel.service).
 """
 
 from __future__ import annotations
@@ -20,6 +26,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import logging
+import sqlite3
 import sys
 from datetime import datetime
 from getpass import getpass
@@ -43,9 +50,10 @@ from .models import Edits, EntryKind, Severity, Signal, plain, usdt
 from .parser import parse_post
 from .pipeline import Pipeline
 from .risk import Assessment, assess, check_settings, load_account
-from .store import Store
+from .store import Store, backup_database
 
 LOGIN_HELP = 'README.md, "Setting up the listener", shows where these values come from.'
+FIX_FIRST = 2   # exit code of `run` when .env must be fixed before a restart can help
 
 
 def setup_logging(log_dir: Path = config.LOG_DIR) -> None:
@@ -315,7 +323,7 @@ async def run_bot() -> int:
     except ConfigError as error:
         print(f"Cannot start: {error}")
         print('README.md, "Setting up the control bot", shows where these values come from.')
-        return 1
+        return FIX_FIRST
 
     async with await Store.open(config.DB_FILE) as store:
         market = open_market()
@@ -351,11 +359,11 @@ async def run_bot() -> int:
             return 0
         except TokenValidationError:
             print("TG_BOT_TOKEN in .env does not look like a bot token. Copy it again from @BotFather.")
-            return 1
+            return FIX_FIRST
         except TelegramUnauthorizedError:
             print("Telegram refused TG_BOT_TOKEN. Copy it again from @BotFather into .env.")
-            return 1
-        except AiogramError as error:
+            return FIX_FIRST
+        except AiogramError as error:   # worth another try: the server's service restarts the bot
             print(f"Telegram could not be reached: {error}")
             return 1
         finally:
@@ -435,6 +443,30 @@ async def run_login() -> int:
         return 0
     finally:
         await client.disconnect()
+
+
+# --------------------------------------------------------------------------
+# backup
+# --------------------------------------------------------------------------
+
+def run_backup(file: str | None) -> int:
+    """Copy the database to FILE, or to backups/kestrel-<date>-<time>.db."""
+    if file:
+        target = Path(file)
+    else:
+        stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+        target = config.BACKUP_DIR / f"kestrel-{stamp}.db"
+    try:
+        version, signals = backup_database(config.DB_FILE, target)
+    except (FileNotFoundError, FileExistsError) as error:
+        print(f"No backup made: {error}")
+        return 1
+    except sqlite3.Error as error:
+        print(f"No backup made: the database could not be read ({error})")
+        return 1
+    print(f"Backup made: {target}")
+    print(f"  schema version {version}, {signals} signals saved")
+    return 0
 
 
 # --------------------------------------------------------------------------
@@ -526,6 +558,9 @@ def main(argv: list[str] | None = None) -> int:
     commands.add_parser("run", help="start the bot: listener, control bot, paper broker and ledger")
     commands.add_parser("login", help="log the listener's Telegram account in (once)")
     commands.add_parser("check", help="show what is set up")
+    backup = commands.add_parser("backup", help="make a safe copy of the database, also while the bot runs")
+    backup.add_argument("file", nargs="?",
+                        help="where to put the copy (default: backups/kestrel-<date>-<time>.db)")
     parse = commands.add_parser("parse", help="test the signal parser on a post")
     parse.add_argument("file", nargs="?", help="text file holding one post (default: paste it)")
     plan = commands.add_parser(
@@ -546,6 +581,8 @@ def main(argv: list[str] | None = None) -> int:
         if args.late and not args.at:
             cli.error("--late needs --at")
         return asyncio.run(run_plan(args))
+    if args.command == "backup":
+        return run_backup(args.file)
 
     setup_logging()
     if args.command == "run":

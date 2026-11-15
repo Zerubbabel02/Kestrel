@@ -2,13 +2,15 @@
 and Telegram by FakeTelegram (the control bot) and FakeClient (the listener)."""
 
 import asyncio
+import os
 import signal
+import sqlite3
 from datetime import datetime, timezone
 
 import httpx
 import pytest
-from aiogram.exceptions import TelegramUnauthorizedError
-from aiogram.methods import GetUpdates, SendMessage
+from aiogram.exceptions import TelegramNetworkError, TelegramUnauthorizedError
+from aiogram.methods import DeleteWebhook, GetUpdates, SendMessage
 from telethon import errors as telegram_errors
 from telethon.tl.types import User
 
@@ -257,14 +259,14 @@ def test_run_starts_even_when_bitunix_cannot_be_reached(run, telegram, bitunix):
 
 def test_run_needs_the_bot_token_and_the_owner_id(run):
     code, output = run("run")                          # the fixture's .env is empty
-    assert code == 1
+    assert code == cli.FIX_FIRST                       # the server's service does not restart after this
     assert "Cannot start: Missing in .env: TG_BOT_TOKEN, OWNER_ID" in output
 
 
 def test_run_explains_a_token_that_is_not_one(run, telegram, monkeypatch):
     monkeypatch.setattr(cli, "load_secrets", lambda: Secrets(tg_bot_token="not a token", owner_id=42))
     code, output = run("run")
-    assert code == 1
+    assert code == cli.FIX_FIRST
     assert "TG_BOT_TOKEN in .env does not look like a bot token." in output
     assert "not a token" not in output                 # the value itself is never printed
 
@@ -272,8 +274,97 @@ def test_run_explains_a_token_that_is_not_one(run, telegram, monkeypatch):
 def test_run_explains_a_token_telegram_refuses(run, telegram):
     telegram.failures = [TelegramUnauthorizedError(method=GetUpdates(), message="Unauthorized")]
     code, output = run("run")                          # the very first call to Telegram is refused
-    assert code == 1 and "Telegram refused TG_BOT_TOKEN." in output
+    assert code == cli.FIX_FIRST and "Telegram refused TG_BOT_TOKEN." in output
     assert "Kestrel stopped." not in output
+
+
+class UnreachableTelegram(CtrlCTelegram):
+    """Telegram cannot be reached at all: the bot's first call fails."""
+
+    async def make_request(self, bot, method, timeout=None):
+        if isinstance(method, DeleteWebhook):
+            raise TelegramNetworkError(method=method, message="Cannot connect to host api.telegram.org")
+        return await super().make_request(bot, method, timeout)
+
+
+def test_run_ends_with_1_when_telegram_cannot_be_reached(run, telegram, monkeypatch):
+    monkeypatch.setattr(cli, "open_telegram", lambda: UnreachableTelegram())
+    code, output = run("run")
+    assert code == 1                                   # worth another try: the service restarts the bot
+    assert "Telegram could not be reached" in output
+
+
+class StopTelegram(CtrlCTelegram):
+    """Lets the bot start, then stops it the way systemd does: with SIGTERM."""
+
+    async def make_request(self, bot, method, timeout=None):
+        if isinstance(method, GetUpdates):
+            signal.raise_signal(signal.SIGTERM)
+            await asyncio.sleep(60)
+            return []
+        return await super().make_request(bot, method, timeout)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="SIGTERM ends a Windows process at once; this is for the server")
+def test_run_stops_cleanly_when_systemd_stops_it(run, telegram, monkeypatch):
+    monkeypatch.setattr(cli, "open_telegram", lambda: StopTelegram())
+    code, output = run("run")
+    assert code == 0
+    assert "Kestrel stopped." in output
+
+
+# --------------------------------------------------------------------------
+# backup
+# --------------------------------------------------------------------------
+
+def make_database(path, signals=2):
+    with sqlite3.connect(path) as db:
+        db.execute("PRAGMA journal_mode = WAL")
+        db.execute("CREATE TABLE signals (id INTEGER PRIMARY KEY)")
+        db.executemany("INSERT INTO signals VALUES (?)", [(n,) for n in range(signals)])
+        db.execute("PRAGMA user_version = 6")
+    db.close()
+
+
+def test_backup_copies_the_database_into_backups(run, tmp_path, monkeypatch):
+    monkeypatch.setattr(config, "BACKUP_DIR", tmp_path / "backups")
+    make_database(config.DB_FILE)
+    code, output = run("backup")
+    assert code == 0
+    [copy] = (tmp_path / "backups").glob("kestrel-*.db")
+    assert f"Backup made: {copy}" in output
+    assert "schema version 6, 2 signals saved" in output
+    with sqlite3.connect(copy) as db:
+        assert db.execute("SELECT COUNT(*) FROM signals").fetchone() == (2,)
+    db.close()
+
+
+def test_backup_holds_what_the_running_bot_has_not_written_back_yet(run, tmp_path):
+    make_database(config.DB_FILE)
+    bot = sqlite3.connect(config.DB_FILE)               # the running bot, its last save still in the -wal file
+    bot.execute("PRAGMA wal_autocheckpoint = 0")
+    bot.execute("INSERT INTO signals VALUES (99)")
+    bot.commit()
+    try:
+        code, output = run("backup", tmp_path / "copy.db")
+    finally:
+        bot.close()
+    assert code == 0 and "3 signals saved" in output
+
+
+def test_backup_never_overwrites_a_file(run, tmp_path):
+    make_database(config.DB_FILE)
+    (tmp_path / "copy.db").write_text("an older backup")
+    code, output = run("backup", tmp_path / "copy.db")
+    assert code == 1 and "No backup made:" in output and "already exists" in output
+    assert (tmp_path / "copy.db").read_text() == "an older backup"
+
+
+def test_backup_without_a_database(run, tmp_path):
+    code, output = run("backup", tmp_path / "copy.db")
+    assert code == 1 and "No backup made: there is no database at" in output
+    assert not (tmp_path / "copy.db").exists()
+    assert not config.DB_FILE.exists()                  # read-only: it does not create one either
 
 
 # --------------------------------------------------------------------------

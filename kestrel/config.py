@@ -26,6 +26,7 @@ ROOT = Path(__file__).resolve().parent.parent
 ENV_FILE = ROOT / ".env"
 DB_FILE = ROOT / "kestrel.db"
 LOG_DIR = ROOT / "logs"
+BACKUP_DIR = ROOT / "backups"   # where `python -m kestrel backup` puts its copies
 # The listener's Telegram login. As good as the account's password: never share or commit it.
 SESSION_FILE = ROOT / "kestrel_listener.session"
 

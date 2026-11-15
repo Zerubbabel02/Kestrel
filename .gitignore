@@ -17,6 +17,7 @@
 
 # Logs and exported trade files
 logs/
+backups/
 *.log
 exports/
 

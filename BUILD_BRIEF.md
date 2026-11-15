@@ -368,9 +368,14 @@ PAPER_POLL_SEC=3        # seconds between price checks on open paper trades
 ## 14. Hosting
 
 - Develop and paper-test on the owner's laptop.
-- Target host: an Oracle Cloud Always Free VM (Ubuntu), if the owner's card passes sign-up. The region must be in a country Bitunix serves. Bitunix restricts the United States, Canada, Singapore, the UAE, Hong Kong and others, so do **not** use a US region. UK South (London) is the suggested region. Oracle fixes the home region at sign-up.
-- Run as a `systemd` service with automatic restart. Provide the unit file and a short deployment README.
-- Fallbacks if Oracle sign-up fails: the laptop, or the owner's Android phone through Termux.
+- Target host: an AWS EC2 instance on the owner's AWS **Free plan** account (already created, no card on file). Changed by the owner for Milestone 7; this replaces the earlier Oracle Cloud plan.
+  - The plan gives USD 100 of credit. It ends on **15 May 2027**, or earlier if the credit runs out. AWS then closes the account and keeps the data for 90 days. Upgrading to the Paid plan within those 90 days restores it.
+  - Region: **Europe (London) eu-west-2**. The region must be in a country Bitunix serves. Bitunix restricts the United States, Canada, Singapore, the UAE, Hong Kong and others, so do **not** use a US region.
+  - Instance: the smallest type the Free plan allows. That is **t4g.micro** (Arm), or **t3.micro** (x86) if t4g.micro is not offered. Ubuntu Server 24.04 LTS, 8 GB gp3 disk, CPU credits set to **Standard**, termination protection on.
+  - SSH with an EC2 key pair (`.pem`) from the owner's Windows laptop. The security group allows SSH (port 22) from anywhere (`0.0.0.0/0`), because the owner's home IP changes often, and no other inbound port. The server accepts keys only, never passwords. The bot only makes outgoing connections.
+- Run as a `systemd` service with automatic restart. Provide the unit file and a short deployment README (`DEPLOY.md`).
+- The deployment README must warn about anything that uses up the credit faster, and list what to back up before the plan ends.
+- Fallbacks: the laptop, or the owner's Android phone through Termux.
 
 ---
 

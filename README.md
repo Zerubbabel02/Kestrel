@@ -12,6 +12,8 @@ Full specification: [BUILD_BRIEF.md](BUILD_BRIEF.md)
 
 Milestones 1 to 5 are built. The listener reads the signal channel and every signal becomes a card in your control bot. You edit it, approve it, and the paper broker trades it at live Bitunix prices. Every channel signal is also traded in the baseline book, to measure the provider. Night auto mode can place a channel signal by itself inside the night window, but it is **off** until you switch it on. Nothing in the code can place a real order.
 
+Milestone 7 adds what is needed to run the bot on a Linux server: a systemd service, a setup script and an update script. [DEPLOY.md](DEPLOY.md) walks through the move to an AWS server, from the AWS console to the first start.
+
 | # | Milestone | State |
 |---|---|---|
 | 1 | Skeleton and parser | Done |
@@ -20,7 +22,7 @@ Milestones 1 to 5 are built. The listener reads the signal channel and every sig
 | 4 | Listener | Done |
 | 5 | Night auto mode | Done |
 | 6 | Live broker (only when the owner asks) | Next, when asked |
-| 7 | Deployment | |
+| 7 | Deployment | Built; the move to the server is in [DEPLOY.md](DEPLOY.md) |
 
 ## Setup
 
@@ -191,6 +193,15 @@ The word after each value says where it came from: `signal`, `default`, `edited`
 ```powershell
 .venv\Scripts\python -m kestrel check
 ```
+
+**Back up the database.** Makes a safe copy of `kestrel.db` in `backups/`, named after the date and time. It works while the bot is running, and it never overwrites a file. Give a file name to choose where the copy goes:
+
+```powershell
+.venv\Scripts\python -m kestrel backup
+.venv\Scripts\python -m kestrel backup backups\before-the-update.db
+```
+
+A plain file copy of `kestrel.db` can miss the latest saves, because SQLite keeps them in `kestrel.db-wal` for a while. The backup copy holds everything in one file.
 
 ## The control bot
 
@@ -365,11 +376,12 @@ Send `/trade` followed by the trade, or a photo with the trade as its caption:
 | [kestrel/models.py](kestrel/models.py) | The data shapes: `Signal`, `TradePlan`, `Trade`, `Card` and the smaller ones. |
 | [kestrel/config.py](kestrel/config.py) | Loads secrets from `.env`. Lists every runtime setting with its default and its validation. |
 | [kestrel/store.py](kestrel/store.py) | SQLite storage: settings, signals, trades, cards, bookkeeping, event log. |
-| [kestrel/main.py](kestrel/main.py) | The `run`, `login`, `check`, `parse` and `plan` commands, and logging. |
+| [kestrel/main.py](kestrel/main.py) | The `run`, `login`, `check`, `parse`, `plan` and `backup` commands, and logging. |
 | [tests/](tests/) | Tests for all of the above. Telegram and Bitunix are played by fakes: the control bot's side and Bitunix in [tests/conftest.py](tests/conftest.py), the listener's side in [tests/test_listener.py](tests/test_listener.py). |
 | [tests/samples/real/](tests/samples/real/) | Real posts from the channel, one per file. |
 | [tests/fixtures/bitunix/](tests/fixtures/bitunix/) | Real Bitunix answers recorded on 2026-11-14, so the tests need no network. |
 | [.env.example](.env.example) | Template for the secrets file. |
+| [deploy/](deploy/) | The server: the systemd service, `setup.sh` and `update.sh`. [DEPLOY.md](DEPLOY.md) explains them. |
 
 `cards.py` and `stats.py` are not in the brief's module table. They were split out of `bot.py` to keep it readable. For the same reason, `pipeline.py` and `ledger.py` hold what the brief puts under the listener and paper mode: `listener.py` only deals with Telegram.
 
