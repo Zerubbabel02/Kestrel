@@ -545,6 +545,22 @@ def normalize_pair(text: str) -> str | None:
     return None
 
 
+def stated_levels(text: str | None) -> tuple[tuple[Decimal, ...], Decimal | None]:
+    """The take profits and the stop loss a post states, wherever they are.
+
+    For update posts such as "Check out your profit / Tp 0.5 / Sl 0.09200",
+    which name no pair but repeat the levels of an earlier call.
+    """
+    lines = clean(text or "")
+    fields = _read_fields(lines, _block_ids(lines), start=0)
+    return fields["take_profits"], fields["stop_loss"]
+
+
+def names_a_pair(text: str | None) -> bool:
+    """True when the post writes out a trading pair in full (ake/usdt, AKEUSDT, $AKE)."""
+    return bool(_pairs_named(clean(text or "")))
+
+
 def mentioned_pairs(text: str | None, pairs: Iterable[str]) -> list[str]:
     """Which of `pairs` (e.g. the open positions) does this post talk about?
 

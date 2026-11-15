@@ -77,6 +77,27 @@ class SignalRecord:
     is_late: bool
     raw_text: str
     signal: Signal
+    post_price: Decimal | None = None   # the market price when the post went out, if known
+    baseline: str | None = None         # what the baseline book did with it; None = not done yet
+
+
+# What the baseline book did with a channel signal (`SignalRecord.baseline`).
+# Anything else stored there is "skipped: <the reason>".
+BASELINE_OPENED = "opened"
+
+
+@dataclass(frozen=True)
+class PriceRange:
+    """The highest and the lowest price in the hours after a signal was posted.
+
+    Both are None when Bitunix had no prices for that stretch (an unlisted
+    pair). Whether high or low is the "best" depends on the direction.
+    """
+
+    signal_id: int
+    hours: int                 # 24 or 72
+    high: Decimal | None
+    low: Decimal | None
 
 
 # --------------------------------------------------------------------------

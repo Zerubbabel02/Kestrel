@@ -11,12 +11,13 @@ from __future__ import annotations
 import csv
 import io
 from collections import Counter
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from decimal import Decimal
 
-from .models import SignalRecord, Trade, TradeStatus, plain, signed
+from .ledger import RANGE_HOURS
+from .models import Direction, PriceRange, SignalRecord, Trade, TradeStatus, plain, signed
 
 # With fewer closed trades than this, /stats says that the sample is small.
 # It is a rule of thumb, not a setting from the brief.
@@ -141,25 +142,55 @@ def _csv(header: Sequence[str], rows: Iterable[Sequence]) -> str:
     return out.getvalue()
 
 
-def signals_csv(records: Iterable[SignalRecord]) -> str:
-    """Every signal as CSV text, one row each. Times are UTC."""
+def best_and_worst(record: SignalRecord, price_range: PriceRange | None) -> list:
+    """The best and the worst price after a signal, seen from its direction, and each as a move from the post price.
+
+    For a long the best price is the highest; for a short, the lowest. A move
+    is in percent of the post price, positive in the trade's favour.
+    """
+    if price_range is None or price_range.high is None:
+        return [None, None, None, None]
+    sign = 1 if record.signal.direction is Direction.LONG else -1
+    best, worst = (price_range.high, price_range.low) if sign > 0 else (price_range.low, price_range.high)
+    moves = [None, None]
+    if record.post_price:
+        moves = [((price - record.post_price) / record.post_price * HUNDRED * sign).quantize(Decimal("0.01"))
+                 for price in (best, worst)]
+    return [best, worst, *moves]
+
+
+def signals_csv(records: Iterable[SignalRecord],
+                ranges: Mapping[tuple[int, int], PriceRange] | None = None) -> str:
+    """Every signal as CSV text, one row each. Times are UTC.
+
+    `ranges` holds the best and worst prices after each channel signal, by
+    (signal ID, hours). The columns stay empty until those hours have passed.
+    """
+    ranges = ranges or {}
     header = [
         "signal_id", "source", "channel_id", "message_id", "posted_at_utc", "detected_at_utc", "late",
         "pair", "direction", "pair_inferred", "direction_inferred", "entry_kind", "entry_price",
-        "entry_low", "entry_high", "take_profits", "stop_loss", "leverage", "amount", "text",
+        "entry_low", "entry_high", "take_profits", "stop_loss", "leverage", "amount", "post_price",
+        "baseline",
     ]
-    rows = (
-        [
+    for hours in RANGE_HOURS:
+        header += [f"best_{hours}h", f"worst_{hours}h", f"best_{hours}h_pct", f"worst_{hours}h_pct"]
+    header.append("text")
+    rows = []
+    for record in records:
+        row = [
             record.id, record.source, record.channel_id, record.message_id, record.posted_at,
             record.detected_at, record.is_late, record.signal.pair, record.signal.direction.value,
             record.signal.pair_inferred, record.signal.direction_inferred,
             record.signal.entry_kind.value if record.signal.entry_kind else None,
             record.signal.entry_price, record.signal.entry_low, record.signal.entry_high,
             " ".join(plain(tp) for tp in record.signal.take_profits),
-            record.signal.stop_loss, record.signal.leverage, record.signal.amount, record.raw_text,
+            record.signal.stop_loss, record.signal.leverage, record.signal.amount, record.post_price,
+            record.baseline,
         ]
-        for record in records
-    )
+        for hours in RANGE_HOURS:
+            row += best_and_worst(record, ranges.get((record.id, hours)))
+        rows.append([*row, record.raw_text])
     return _csv(header, rows)
 
 

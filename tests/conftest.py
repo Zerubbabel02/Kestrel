@@ -5,6 +5,7 @@ import inspect
 import json
 import re
 from datetime import datetime, timedelta, timezone
+from decimal import Decimal as D
 from pathlib import Path
 
 import httpx
@@ -132,11 +133,31 @@ class FakeBitunix:
             return self._ok(self.tiers[params["symbol"]])
         if path == market_module.KLINE_PATH:
             rows = self.candles.get(params["symbol"], [])
+            if params.get("interval") == "1h":
+                rows = self._hours(rows)
+            elif params.get("interval") != "1m":
+                rows = []   # like the real API: an interval it does not know gets an empty answer
             if "endTime" in params:
                 rows = [row for row in rows if int(row["time"]) < int(params["endTime"])]
             rows = sorted(rows, key=lambda row: int(row["time"]), reverse=True)
             return self._ok(rows[:int(params.get("limit", 100))])
         return httpx.Response(404, text="no such path")
+
+    @staticmethod
+    def _hours(minutes: list[dict]) -> list[dict]:
+        """One-hour candles made from the one-minute ones, as Bitunix would serve them."""
+        hours: dict[int, list[dict]] = {}
+        for row in sorted(minutes, key=lambda row: int(row["time"])):
+            hours.setdefault(int(row["time"]) // 3_600_000 * 3_600_000, []).append(row)
+        return [
+            {"time": str(start), "open": rows[0]["open"], "close": rows[-1]["close"],
+             "high": str(max(D(row["high"]) for row in rows)), "low": str(min(D(row["low"]) for row in rows))}
+            for start, rows in hours.items()
+        ]
+
+    def kline_intervals(self) -> list[str]:
+        """The interval of every candle request so far, in order."""
+        return [params.get("interval") for path, params in self.requests if path == market_module.KLINE_PATH]
 
     @staticmethod
     def _ok(data) -> httpx.Response:

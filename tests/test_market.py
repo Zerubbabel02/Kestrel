@@ -204,6 +204,61 @@ async def test_price_at_a_past_moment(bitunix):
         assert await market.price_at("ETHUSDT", NOON + timedelta(seconds=70)) is None
 
 
+async def test_the_price_when_a_post_went_out(bitunix):
+    bitunix.add_candle("ETHUSDT", NOON, low=1990, high=2010, open=2000, close=2005)
+    async with Market(bitunix.client()) as market:
+        assert await market.price_when_posted("ETHUSDT", NOON, late=False) == D("1929.2")   # just in: live
+        assert await market.price_when_posted("ETHUSDT", NOON, late=True) == D("2000")      # late: its minute
+
+
+# --------------------------------------------------------------------------
+# Best and worst price over a stretch of time
+# --------------------------------------------------------------------------
+
+async def test_one_hour_candles_are_made_of_the_minutes_inside_them(bitunix):
+    bitunix.add_candle("ETHUSDT", NOON, low=1990, high=2000, open=1995, close=1999)
+    bitunix.add_candle("ETHUSDT", NOON + 59 * MINUTE, low=1980, high=2020, open=1999, close=2010)
+    bitunix.add_candle("ETHUSDT", NOON + 60 * MINUTE, low=2010, high=2011)
+    async with Market(bitunix.client()) as market:
+        first, second = await market.candles("ETHUSDT", NOON, interval="1h")
+        assert (first.time, first.open, first.high, first.low, first.close) == (
+            NOON, D("1995"), D("2020"), D("1980"), D("2010"))
+        assert second.time == NOON + timedelta(hours=1)
+        assert bitunix.kline_intervals() == ["1h"]
+
+
+async def test_an_unknown_candle_interval_is_refused(bitunix):
+    async with Market(bitunix.client()) as market:
+        with pytest.raises(ValueError):
+            await market.candles("ETHUSDT", NOON, interval="1H")   # Bitunix would answer it with nothing
+
+
+async def test_a_price_range_uses_hours_in_the_middle_and_minutes_at_the_ends(bitunix):
+    posted = NOON + timedelta(minutes=12, seconds=30)
+    bitunix.add_candle("ETHUSDT", NOON + 12 * MINUTE, low=1500, high=2500)   # the post's own minute: left out
+    bitunix.add_candle("ETHUSDT", NOON + 13 * MINUTE, low=1995, high=2001)
+    bitunix.add_candle("ETHUSDT", NOON + timedelta(hours=5, minutes=3), low=1950, high=2040)
+    bitunix.add_candle("ETHUSDT", NOON + timedelta(hours=24, minutes=12), low=1990, high=2090)   # last minute
+    bitunix.add_candle("ETHUSDT", NOON + timedelta(hours=24, minutes=13), low=100, high=9000)    # after the end
+    async with Market(bitunix.client()) as market:
+        found = await market.price_range("ETHUSDT", posted, posted + timedelta(hours=24))
+    assert found == (D("2090"), D("1950"))
+    assert bitunix.kline_intervals() == ["1m", "1h", "1m"]     # 3 requests for a whole day
+
+
+async def test_a_short_price_range_uses_minutes_only(bitunix):
+    bitunix.add_candle("ETHUSDT", NOON + 10 * MINUTE, low=1995, high=2001)
+    async with Market(bitunix.client()) as market:
+        found = await market.price_range("ETHUSDT", NOON + 5 * MINUTE, NOON + 40 * MINUTE)
+    assert found == (D("2001"), D("1995"))
+    assert bitunix.kline_intervals() == ["1m"]
+
+
+async def test_a_price_range_without_candles_is_none(bitunix):
+    async with Market(bitunix.client()) as market:
+        assert await market.price_range("ETHUSDT", NOON, NOON + timedelta(hours=72)) is None
+
+
 # --------------------------------------------------------------------------
 # Trouble on the line
 # --------------------------------------------------------------------------

@@ -20,7 +20,7 @@ from __future__ import annotations
 import json
 import logging
 from dataclasses import replace
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
@@ -36,6 +36,7 @@ from .models import (
     Edits,
     EntryKind,
     ExitReason,
+    PriceRange,
     Signal,
     SignalRecord,
     Trade,
@@ -163,6 +164,26 @@ MIGRATIONS = [
 
     CREATE INDEX cards_by_status ON cards (status);
     """,
+    # Version 5: the signal ledger. `post_price` is the market price when the
+    # post went out. `baseline` says what the baseline book did with a channel
+    # signal: 'opened', or 'skipped: <why>'; NULL means not done yet, and it
+    # is tried again. `price_ranges` holds the highest and lowest price in the
+    # 24 and 72 hours after each channel signal.
+    """
+    ALTER TABLE signals ADD COLUMN post_price TEXT;
+    ALTER TABLE signals ADD COLUMN baseline TEXT;
+
+    CREATE TABLE price_ranges (
+        signal_id   INTEGER NOT NULL REFERENCES signals (id),
+        hours       INTEGER NOT NULL,
+        high        TEXT,              -- both NULL: Bitunix had no prices for that stretch
+        low         TEXT,
+        measured_at TEXT NOT NULL,
+        PRIMARY KEY (signal_id, hours)
+    );
+
+    CREATE INDEX cards_by_signal ON cards (signal_id);
+    """,
 ]
 
 
@@ -227,6 +248,8 @@ def _signal_record(row: aiosqlite.Row) -> SignalRecord:
         is_late=bool(row["is_late"]),
         raw_text=row["raw_text"],
         signal=signal,
+        post_price=_price(row["post_price"]),
+        baseline=row["baseline"],
     )
 
 
@@ -558,6 +581,54 @@ class Store:
         async with self._db.execute("SELECT * FROM signals ORDER BY id") as cursor:
             return [_signal_record(row) for row in await cursor.fetchall()]
 
+    async def set_post_price(self, signal_id: int, price: Decimal | None) -> None:
+        """Remember the market price when the post went out."""
+        await self._db.execute("UPDATE signals SET post_price = ? WHERE id = ?", (_price_text(price), signal_id))
+        await self._db.commit()
+
+    # ----------------------------------------------------------------------
+    # The signal ledger
+    # ----------------------------------------------------------------------
+
+    async def set_baseline(self, signal_id: int, outcome: str) -> None:
+        """Record what the baseline book did with a signal: 'opened', or 'skipped: <why>'."""
+        await self._db.execute("UPDATE signals SET baseline = ? WHERE id = ?", (outcome, signal_id))
+        await self._db.commit()
+
+    async def signals_without_baseline(self) -> list[SignalRecord]:
+        """Channel signals the baseline book has not dealt with yet, oldest first."""
+        async with self._db.execute(
+            "SELECT * FROM signals WHERE source = 'channel' AND baseline IS NULL ORDER BY id"
+        ) as cursor:
+            return [_signal_record(row) for row in await cursor.fetchall()]
+
+    async def signals_to_measure(self, hours: int, now: datetime) -> list[SignalRecord]:
+        """Channel signals posted at least `hours` ago whose price range over those hours is not saved yet."""
+        async with self._db.execute(
+            "SELECT * FROM signals WHERE source = 'channel' AND posted_at <= ? "
+            "AND id NOT IN (SELECT signal_id FROM price_ranges WHERE hours = ?) ORDER BY id",
+            (_time_text(now - timedelta(hours=hours)), hours),
+        ) as cursor:
+            return [_signal_record(row) for row in await cursor.fetchall()]
+
+    async def save_range(self, price_range: PriceRange) -> None:
+        await self._db.execute(
+            "INSERT OR REPLACE INTO price_ranges (signal_id, hours, high, low, measured_at) VALUES (?, ?, ?, ?, ?)",
+            (price_range.signal_id, price_range.hours, _price_text(price_range.high),
+             _price_text(price_range.low), _time_text(utcnow())),
+        )
+        await self._db.commit()
+
+    async def price_ranges(self) -> dict[tuple[int, int], PriceRange]:
+        """Every saved price range, by (signal ID, hours). For /export."""
+        async with self._db.execute("SELECT * FROM price_ranges") as cursor:
+            rows = await cursor.fetchall()
+        return {
+            (row["signal_id"], row["hours"]): PriceRange(
+                row["signal_id"], row["hours"], _price(row["high"]), _price(row["low"]))
+            for row in rows
+        }
+
     # ----------------------------------------------------------------------
     # Cards
     # ----------------------------------------------------------------------
@@ -591,6 +662,13 @@ class Store:
         """The cards still waiting for the owner's answer, oldest first."""
         async with self._db.execute(
             "SELECT * FROM cards WHERE status = 'waiting' ORDER BY id"
+        ) as cursor:
+            return [_card(row) for row in await cursor.fetchall()]
+
+    async def cards_for_signal(self, signal_id: int) -> list[Card]:
+        """Every card sent for this signal, oldest first."""
+        async with self._db.execute(
+            "SELECT * FROM cards WHERE signal_id = ? ORDER BY id", (signal_id,)
         ) as cursor:
             return [_card(row) for row in await cursor.fetchall()]
 

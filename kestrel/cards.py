@@ -381,6 +381,49 @@ def cancelled_text(trade: Trade) -> str:
     return "⚪ " + _title(trade, "limit order cancelled") + "\n" + why + " Nothing was traded."
 
 
+# --------------------------------------------------------------------------
+# Channel posts that are not signals
+# --------------------------------------------------------------------------
+
+@dataclass(frozen=True)
+class OpenTrade:
+    """An open trade that an update post seems to be about, and why the bot thinks so."""
+
+    pair: str
+    direction: Direction
+    books: tuple[str, ...]   # "your trade", "baseline book"
+    why: str                 # "it names AKE", "it repeats the TP 0.5 and the SL 0.092"
+
+
+def update_text(text: str, *, channel: str, posted_at: datetime, timezone_name: str,
+                about: Sequence[OpenTrade]) -> str:
+    """An update post about an open trade, passed on as information. Nothing is acted on."""
+    lines = [
+        f"ℹ️ <b>Update from {escape(channel or 'the signal channel')}</b> · posted "
+        f"{local(posted_at, timezone_name, '%d %b %H:%M')}",
+        _quote(text),
+        "It looks like it is about:" if len(about) == 1 else "It could be about any of these:",
+    ]
+    for trade in about:
+        lines.append(f"• {trade.pair} {trade.direction.value} ({', '.join(trade.books)}): {escape(trade.why)}")
+    lines.append("Information only. Nothing was changed.")
+    return "\n".join(lines)
+
+
+def edited_after_trade_text(text: str, pair: str, direction: Direction) -> str:
+    """The post behind a trade that was already placed has been edited."""
+    return "\n".join([
+        f"✏️ The channel edited the post behind your {pair} {direction.value} trade, after the order was placed.",
+        _quote(text),
+        "The trade was not changed. Check its TP and SL with /positions if the new text matters.",
+    ])
+
+
+def no_longer_a_signal_text(reason: str) -> str:
+    return (f"✏️ The channel edited this post, and it no longer reads as a signal ({escape(reason)}). "
+            "The card is unchanged. Reject it if the call was withdrawn.")
+
+
 def positions_text(
     trades: Sequence[Trade], prices: Mapping[str, Decimal], now: datetime, timezone_name: str
 ) -> str:

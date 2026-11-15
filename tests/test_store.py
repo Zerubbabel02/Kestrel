@@ -1,6 +1,7 @@
 """Store tests. Each test gets its own throwaway database file."""
 
 import sqlite3
+from contextlib import closing
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal as D
@@ -15,6 +16,7 @@ from kestrel.models import (
     Edits,
     EntryKind,
     ExitReason,
+    PriceRange,
     Signal,
     Trade,
     TradeStatus,
@@ -85,8 +87,9 @@ async def test_a_bad_stored_value_falls_back_to_the_default(tmp_path):
     path = tmp_path / "t.db"
     async with await Store.open(path):
         pass
-    with sqlite3.connect(path) as db:   # simulate a value that is no longer valid
+    with closing(sqlite3.connect(path)) as db:   # simulate a value that is no longer valid
         db.execute("INSERT INTO settings VALUES ('MAX_LEVERAGE', 'banana', '2026-01-01')")
+        db.commit()
     async with await Store.open(path) as store:
         assert store.settings["MAX_LEVERAGE"] == 5
 
@@ -424,11 +427,84 @@ async def test_a_version_3_database_gets_the_cards_table(tmp_path):
     old.close()
 
     async with await Store.open(path) as store:
-        assert await store.schema_version() == len(MIGRATIONS) == 4
+        assert await store.schema_version() == len(MIGRATIONS) == 5
         assert (await store.get_signal(1)).signal == Signal("AKEUSDT", Direction.LONG)   # nothing lost
         card = await store.add_card(Card(id=0, signal_id=1, status=CardStatus.WAITING,
                                          created_at=POSTED, expires_at=POSTED + timedelta(minutes=30)))
         assert await store.waiting_cards() == [card]
+
+
+async def test_a_version_4_database_gets_the_signal_ledger(tmp_path):
+    path = tmp_path / "old.db"
+    old = sqlite3.connect(path)   # the database as Milestone 3 left it
+    old.executescript("".join(MIGRATIONS[:4]) + "PRAGMA user_version = 4;")
+    old.execute(
+        "INSERT INTO signals (source, posted_at, detected_at, raw_text, pair, direction) "
+        "VALUES ('manual', '2026-11-14T09:30:00+00:00', '2026-11-14T09:30:01+00:00', 'x', 'AKEUSDT', 'LONG')"
+    )
+    old.commit()
+    old.close()
+
+    async with await Store.open(path) as store:
+        assert await store.schema_version() == 5
+        record = await store.get_signal(1)
+        assert (record.signal, record.post_price, record.baseline) == (Signal("AKEUSDT", Direction.LONG), None, None)
+        assert await store.price_ranges() == {}
+
+
+# --------------------------------------------------------------------------
+# The signal ledger
+# --------------------------------------------------------------------------
+
+async def a_channel_signal(store, message_id, posted_at=POSTED, source="channel"):
+    return await store.add_signal(
+        Signal("AKEUSDT", Direction.LONG), source=source, raw_text="x", posted_at=posted_at,
+        channel_id=-100123 if source == "channel" else None, message_id=message_id if source == "channel" else None,
+    )
+
+
+async def test_the_post_price_and_the_baseline_outcome_are_kept(tmp_path):
+    async with await Store.open(tmp_path / "t.db") as store:
+        signal_id = await a_channel_signal(store, 1)
+        await store.set_post_price(signal_id, D("0.002630"))
+        await store.set_baseline(signal_id, "opened")
+        record = await store.get_signal(signal_id)
+        assert (record.post_price, record.baseline) == (D("0.002630"), "opened")
+
+
+async def test_only_channel_signals_wait_for_the_baseline_book(tmp_path):
+    async with await Store.open(tmp_path / "t.db") as store:
+        first = await a_channel_signal(store, 1)
+        second = await a_channel_signal(store, 2)
+        await a_channel_signal(store, None, source="manual")
+        await store.set_baseline(first, "skipped: AKEUSDT is not listed on Bitunix")
+        assert [record.id for record in await store.signals_without_baseline()] == [second]
+
+
+async def test_a_signal_is_measured_once_its_hours_have_passed(tmp_path):
+    async with await Store.open(tmp_path / "t.db") as store:
+        signal_id = await a_channel_signal(store, 1)
+        await a_channel_signal(store, None, source="manual")          # never measured
+        assert await store.signals_to_measure(24, POSTED + timedelta(hours=23)) == []
+        due = await store.signals_to_measure(24, POSTED + timedelta(hours=24))
+        assert [record.id for record in due] == [signal_id]
+        assert await store.signals_to_measure(72, POSTED + timedelta(hours=24)) == []
+
+        await store.save_range(PriceRange(signal_id, 24, D("0.0031"), D("0.0024")))
+        await store.save_range(PriceRange(signal_id, 72, None, None))   # no prices for it
+        assert await store.signals_to_measure(24, POSTED + timedelta(days=9)) == []
+        assert await store.price_ranges() == {
+            (signal_id, 24): PriceRange(signal_id, 24, D("0.0031"), D("0.0024")),
+            (signal_id, 72): PriceRange(signal_id, 72, None, None),
+        }
+
+
+async def test_the_cards_of_one_signal(tmp_path):
+    async with await Store.open(tmp_path / "t.db") as store:
+        card = await a_card(store)
+        other = await a_channel_signal(store, 9)
+        assert await store.cards_for_signal(card.signal_id) == [card]
+        assert await store.cards_for_signal(other) == []
 
 
 # --------------------------------------------------------------------------

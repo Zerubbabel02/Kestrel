@@ -93,20 +93,29 @@ class PaperBroker:
     async def positions(self, book: Book = Book.OWNER) -> list[Trade]:
         return await self._store.active_trades(mode=self.mode, book=book)
 
-    async def open(self, plan: TradePlan, signal_id: int | None = None, *, book: Book = Book.OWNER) -> Trade:
-        """Open a paper trade for this plan.
+    async def open(self, plan: TradePlan, signal_id: int | None = None, *, book: Book = Book.OWNER,
+                   at: datetime | None = None, price: Decimal | None = None) -> Trade:
+        """Open a paper trade for this plan, at the live price.
 
         `book` is the owner's own book by default. The baseline ledger, which
         paper-trades every signal to measure the provider, uses Book.BASELINE.
+
+        `at` and `price` open the trade as of an earlier moment, at the price
+        of that moment. The baseline book uses this to enter a post found late
+        at the price when it went out. The price watcher then replays the time
+        since from candles, as it does after any gap.
         """
         if plan.quantity <= 0:
             raise BrokerError(f"The quantity for {plan.pair} is zero.")
+        if (at is None) != (price is None):
+            raise ValueError("give both `at` and `price`, or neither")
         async with self._lock:
-            try:
-                price = await self._market.price(plan.pair)
-            except MarketError as error:
-                raise BrokerError(f"No price for {plan.pair}: {error}") from error
-            now = self._now()
+            if price is None:
+                try:
+                    price = await self._market.price(plan.pair)
+                except MarketError as error:
+                    raise BrokerError(f"No price for {plan.pair}: {error}") from error
+            now = at or self._now()
             sign = side(plan.direction)
             is_limit = plan.entry_kind is EntryKind.PRICE
             trade = Trade(

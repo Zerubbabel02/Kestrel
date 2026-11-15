@@ -43,6 +43,8 @@ TIERS_MAX_AGE_SEC = 6 * 3600
 CANDLES_PER_REQUEST = 200      # Bitunix's maximum
 MAX_CANDLE_REQUESTS = 500      # safety stop, about 69 days of minutes
 MINUTE = timedelta(minutes=1)
+HOUR = timedelta(hours=1)
+INTERVALS = ("1m", "1h")       # the candle lengths this bot asks for
 
 
 class MarketError(Exception):
@@ -65,6 +67,15 @@ def _minute_floor(moment: datetime) -> datetime:
 def _minute_ceil(moment: datetime) -> datetime:
     floor = _minute_floor(moment)
     return floor if floor == moment else floor + MINUTE
+
+
+def _hour_floor(moment: datetime) -> datetime:
+    return moment.replace(minute=0, second=0, microsecond=0)
+
+
+def _hour_ceil(moment: datetime) -> datetime:
+    floor = _hour_floor(moment)
+    return floor if floor == moment else floor + HOUR
 
 
 def _rules(row: dict) -> PairRules:
@@ -229,15 +240,21 @@ class Market:
             raise MarketError(f"Bitunix has no price for {symbol}", code=UNKNOWN_SYMBOL)
         return found[symbol]
 
-    async def candles(self, symbol: str, start: datetime, end: datetime | None = None) -> list[Candle]:
-        """Closed one-minute candles that began at or after `start`, oldest first.
+    async def candles(self, symbol: str, start: datetime, end: datetime | None = None,
+                      interval: str = "1m") -> list[Candle]:
+        """Closed candles that began at or after `start`, oldest first.
 
         With `end`, only candles that began before it. Bitunix hands candles
         out backwards from an end time, 200 at a time, and leaves out the
-        minute still in progress, so this walks back page by page until it
+        candle still in progress, so this walks back page by page until it
         reaches `start`.
+
+        `interval` is "1m" (one minute) or "1h" (one hour). Bitunix wants
+        these exact spellings: "1H" gets an empty answer, not an error.
         """
-        params: dict[str, Any] = {"symbol": symbol, "interval": "1m", "limit": CANDLES_PER_REQUEST}
+        if interval not in INTERVALS:
+            raise ValueError(f"unknown candle interval {interval!r}")
+        params: dict[str, Any] = {"symbol": symbol, "interval": interval, "limit": CANDLES_PER_REQUEST}
         if end is not None:
             params["endTime"] = _ms(_minute_ceil(end))
         found: list[Candle] = []
@@ -251,6 +268,32 @@ class Market:
         else:
             log.warning("Stopped reading %s candles after %d requests", symbol, MAX_CANDLE_REQUESTS)
         return found
+
+    async def price_range(self, symbol: str, start: datetime, end: datetime) -> tuple[Decimal, Decimal] | None:
+        """The highest and the lowest price from `start` to `end`, or None if Bitunix has no candles for it.
+
+        One-hour candles cover the whole hours in between, and one-minute
+        candles the ragged ends. So 72 hours take three requests instead of
+        twenty-two, and nothing from before `start` slips in.
+        """
+        first_hour = _hour_ceil(start)
+        last_hour = _hour_floor(end)
+        if first_hour >= last_hour:
+            candles = await self.candles(symbol, _minute_ceil(start), end)
+        else:
+            candles = (await self.candles(symbol, _minute_ceil(start), first_hour)
+                       + await self.candles(symbol, first_hour, last_hour, interval="1h")
+                       + await self.candles(symbol, last_hour, end))
+        if not candles:
+            return None
+        return max(candle.high for candle in candles), min(candle.low for candle in candles)
+
+    async def price_when_posted(self, symbol: str, posted_at: datetime, *, late: bool) -> Decimal | None:
+        """The price when a post went out: the live price for a post that has just
+        arrived, the price of that minute for one found late. None when not known."""
+        if late:
+            return await self.price_at(symbol, posted_at)
+        return await self.price(symbol)
 
     async def price_at(self, symbol: str, moment: datetime) -> Decimal | None:
         """The price at a past moment, to the nearest minute.

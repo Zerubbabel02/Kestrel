@@ -1,17 +1,18 @@
 """Entry point. Run with:  python -m kestrel <command>
 
-Commands so far (Milestones 1 to 3):
+Commands so far (Milestones 1 to 4):
 
-    run            Start the bot: the control bot in Telegram and the paper
-                   broker. Runs until Ctrl+C.
-    check          Show what is set up: .env values, database, settings,
-                   and whether Bitunix can be reached.
+    run            Start the bot: the listener that reads the channel, the
+                   control bot in Telegram, the paper broker and the signal
+                   ledger. Runs until Ctrl+C.
+    login          Log the listener's Telegram account in, once. Saves the
+                   session file the listener uses from then on.
+    check          Show what is set up: .env values, the listener's login,
+                   database, settings, and whether Bitunix can be reached.
     parse [FILE]   Read a post from FILE (or from pasted text) and show what
                    the parser makes of it.
     plan [FILE]    Read a post and show the trade the bot would plan for it,
                    at live Bitunix prices. Places nothing.
-
-`run` does not read the signal channel yet. That is the listener, Milestone 4.
 """
 
 from __future__ import annotations
@@ -21,6 +22,7 @@ import asyncio
 import logging
 import sys
 from datetime import datetime
+from getpass import getpass
 from decimal import Decimal, InvalidOperation
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
@@ -28,16 +30,22 @@ from zoneinfo import ZoneInfo
 
 from aiogram.exceptions import AiogramError, TelegramUnauthorizedError
 from aiogram.utils.token import TokenValidationError
+from telethon import errors as telegram_errors
 
 from . import config
 from .bot import ControlBot
 from .brokers.paper import PaperBroker
-from .config import ConfigError, load_secrets, setting_text
+from .config import ConfigError, Secrets, load_secrets, setting_text
+from .ledger import Ledger
+from .listener import Listener, ListenerError, make_client, protect_session, resolve_channel
 from .market import Market, MarketError
 from .models import Edits, EntryKind, Severity, Signal, plain, usdt
 from .parser import parse_post
+from .pipeline import Pipeline
 from .risk import Assessment, assess, check_settings, load_account
 from .store import Store
+
+LOGIN_HELP = 'README.md, "Setting up the listener", shows where these values come from.'
 
 
 def setup_logging(log_dir: Path = config.LOG_DIR) -> None:
@@ -65,6 +73,21 @@ def open_market() -> Market:
 def open_telegram():
     """How the control bot reaches Telegram. None means the real Telegram; tests swap in a fake."""
     return None
+
+
+def open_listener_client(secrets: Secrets):
+    """The listener's Telegram user client. Tests swap in a fake."""
+    return make_client(secrets.tg_api_id, secrets.tg_api_hash)
+
+
+def listener_problem(secrets: Secrets) -> str:
+    """Why the listener cannot start, or '' when it can."""
+    missing = secrets.missing("tg_api_id", "tg_api_hash", "channel")
+    if missing:
+        return f"it needs {', '.join(missing)} in .env"
+    if not config.SESSION_FILE.exists():
+        return "its account is not logged in yet. Run: python -m kestrel login"
+    return ""
 
 
 def read_post(file: str | None) -> str:
@@ -267,8 +290,23 @@ async def run_plan(args: argparse.Namespace) -> int:
 # run
 # --------------------------------------------------------------------------
 
+async def _listen_once_started(control: ControlBot, listener: Listener) -> None:
+    """Start reading the channel once the control bot is up, so the hello comes before any card."""
+    await control.started.wait()
+    protect_session()
+    try:
+        await listener.run()
+    except Exception:   # a bug: say so, rather than let the channel go quiet without a word
+        log.exception("The listener crashed")
+        try:
+            await control.say("⚠️ The listener crashed, so the channel is not being read. The details are in "
+                              "logs/kestrel.log. Restart the bot.")
+        except AiogramError:
+            pass
+
+
 async def run_bot() -> int:
-    """Start the control bot and the paper broker, and serve until stopped."""
+    """Start the listener, the control bot, the paper broker and the ledger, and serve until stopped."""
     try:
         secrets = load_secrets()
         secrets.require("tg_bot_token", "owner_id")
@@ -280,6 +318,9 @@ async def run_bot() -> int:
     async with await Store.open(config.DB_FILE) as store:
         market = open_market()
         broker = PaperBroker(store, market)
+        ledger = Ledger(store, market, broker)
+        listener: Listener | None = None
+        listening: asyncio.Task | None = None
         try:
             try:
                 await market.start()
@@ -293,7 +334,16 @@ async def run_bot() -> int:
                 token=secrets.tg_bot_token, owner_id=secrets.owner_id,
                 store=store, market=market, broker=broker, session=open_telegram(),
             )
+            problem = listener_problem(secrets)
+            if problem:
+                print(f"The channel is not being read: {problem}")
+            else:
+                pipeline = Pipeline(store=store, market=market, control=control, ledger=ledger)
+                listener = Listener(open_listener_client(secrets), secrets.channel, pipeline, control)
+                listening = asyncio.create_task(_listen_once_started(control, listener), name="listener")
+                print("The listener will read the channel once the control bot is up.")
             broker.start()
+            ledger.start()
             print("Kestrel is running in paper mode. Press Ctrl+C to stop.")
             await control.run()
             return 0
@@ -307,8 +357,82 @@ async def run_bot() -> int:
             print(f"Telegram could not be reached: {error}")
             return 1
         finally:
+            if listener is not None:
+                await listener.stop()
+            if listening is not None:
+                listening.cancel()
+                await asyncio.gather(listening, return_exceptions=True)
+            await ledger.stop()
             await broker.stop()
             await market.close()
+
+
+# --------------------------------------------------------------------------
+# login
+# --------------------------------------------------------------------------
+
+def _ask_phone() -> str:
+    while True:
+        answer = input("Phone number of the listener account, with the country code (for example +234...): ")
+        if ":" in answer:   # Telethon would take this for a bot token; the listener must be a user
+            print("That looks like a bot token. The listener logs in as a user: give a phone number.")
+            continue
+        return answer.strip()
+
+
+def _ask_code() -> str:
+    return input("Telegram has sent a login code, usually as a message in the Telegram app of that "
+                 "account. Type it here: ").strip()
+
+
+def _ask_password() -> str:
+    return getpass("This account has two-step verification. Type its password (it is not shown): ")
+
+
+async def run_login() -> int:
+    """Log the listener's Telegram account in, once, and save the session file."""
+    try:
+        secrets = load_secrets()
+        secrets.require("tg_api_id", "tg_api_hash")
+    except ConfigError as error:
+        print(f"Cannot log in: {error}")
+        print(LOGIN_HELP)
+        return 1
+
+    print("This logs the listener in to Telegram as a user account. It is done once; the login is")
+    print(f"saved in {config.SESSION_FILE.name}, which works like the account's password. Never share it.\n")
+    client = open_listener_client(secrets)
+    try:
+        try:
+            await client.start(phone=_ask_phone, code_callback=_ask_code, password=_ask_password)
+        except (telegram_errors.RPCError, ValueError) as error:
+            print(f"\nTelegram refused the login: {error}")
+            return 1
+        except OSError as error:
+            print(f"\nTelegram could not be reached: {error}")
+            return 1
+        protect_session()
+        me = await client.get_me()
+        print(f"\nLogged in as {me.first_name or ''}" + (f" (@{me.username})" if me.username else "") + ".")
+
+        if not secrets.channel:
+            print("CHANNEL is still empty in .env. Fill it in, then run: python -m kestrel check")
+        else:
+            try:
+                channel = await resolve_channel(client, secrets.channel)
+            except ListenerError as error:
+                print(f"But: {error}")
+                return 1
+            print(f"The channel is {channel.title}.")
+            if channel.left:
+                print("This account has not joined it yet. Join the channel in the Telegram app with this "
+                      "account, or new posts will not reach the bot.")
+        print("\nTurn on two-step verification for this account, if it is not on yet: in Telegram, "
+              "Settings > Privacy and Security > Two-Step Verification.")
+        print("Next: python -m kestrel run")
+        return 0
+    finally:
+        await client.disconnect()
 
 
 # --------------------------------------------------------------------------
@@ -331,6 +455,7 @@ async def run_check() -> int:
     needed = secrets.missing("tg_bot_token", "owner_id")
     print("  Control bot: " + (f"cannot start yet, needs {' and '.join(needed)}" if needed
                                else "has what it needs (python -m kestrel run)"))
+    listener_ok = await check_listener(secrets)
 
     async with await Store.open(config.DB_FILE) as store:
         version = await store.schema_version()
@@ -360,7 +485,33 @@ async def run_check() -> int:
         return 1
     finally:
         await market.close()
-    return 0
+    return 0 if listener_ok else 1
+
+
+async def check_listener(secrets: Secrets) -> bool:
+    """Print whether the listener can read the channel. False only when it is set up but does not work."""
+    problem = listener_problem(secrets)
+    if problem:
+        print(f"  Listener: off, {problem}")
+        return True   # not set up yet is not a fault: the rest of the bot works without it
+    client = open_listener_client(secrets)
+    try:
+        await asyncio.wait_for(client.connect(), timeout=20)
+        if not await client.is_user_authorized():
+            print("  Listener: the saved login no longer works. Run: python -m kestrel login")
+            return False
+        channel = await resolve_channel(client, secrets.channel)
+        joined = "not joined yet: join it with that account" if channel.left else "joined"
+        print(f"  Listener: logged in, channel {channel.title} ({joined})")
+        return not channel.left
+    except ListenerError as error:
+        print(f"  Listener: {error}")
+        return False
+    except (OSError, asyncio.TimeoutError, telegram_errors.RPCError) as error:
+        print(f"  Listener: Telegram could not be reached ({type(error).__name__}: {error})")
+        return False
+    finally:
+        await client.disconnect()
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -370,7 +521,8 @@ def main(argv: list[str] | None = None) -> int:
 
     cli = argparse.ArgumentParser(prog="kestrel", description="Telegram signal bot for Bitunix futures.")
     commands = cli.add_subparsers(dest="command", required=True)
-    commands.add_parser("run", help="start the bot (control bot and paper broker)")
+    commands.add_parser("run", help="start the bot: listener, control bot, paper broker and ledger")
+    commands.add_parser("login", help="log the listener's Telegram account in (once)")
     commands.add_parser("check", help="show what is set up")
     parse = commands.add_parser("parse", help="test the signal parser on a post")
     parse.add_argument("file", nargs="?", help="text file holding one post (default: paste it)")
@@ -402,4 +554,10 @@ def main(argv: list[str] | None = None) -> int:
         if code == 0:
             print("Kestrel stopped.")
         return code
+    if args.command == "login":
+        try:
+            return asyncio.run(run_login())
+        except (KeyboardInterrupt, EOFError):
+            print("\nLogin cancelled.")
+            return 1
     return asyncio.run(run_check())

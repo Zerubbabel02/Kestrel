@@ -218,6 +218,8 @@ class ControlBot:
         self.market = market
         self.broker = broker
         self.channel_name = ""             # shown on channel cards; the listener fills it in
+        self.channel_status = ""           # for /status, e.g. "watching"; the listener keeps it up to date
+        self.started = asyncio.Event()     # set once the bot is ready; the listener waits for it
         self._owner = owner_id
         self._now = clock                  # tests pass in a clock they can move
         self._lock = asyncio.Lock()        # one thing at a time changes a card
@@ -300,6 +302,7 @@ class ControlBot:
             await self.say("\n".join(lines))
         except AiogramError as error:
             log.warning("Could not message the owner (%s). Open the bot in Telegram and press Start.", error)
+        self.started.set()
 
     async def stop(self) -> None:
         if self._sweeper is not None:
@@ -362,22 +365,23 @@ class ControlBot:
     # ----------------------------------------------------------------------
 
     async def open_card(
-        self, record: SignalRecord, *, reference: Decimal | None = None, reply_to: int | None = None
+        self, record: SignalRecord, *, reference: Decimal | None = None, price: Decimal | None = None,
+        reply_to: int | None = None,
     ) -> Card:
         """Save and send the card for a signal that was just detected.
 
         `reference` is the market price when the post went out. When it is not
         given it is looked up: the live price for a post that has just
-        arrived, the price of that minute for a late one.
+        arrived, the price of that minute for a late one. `price` is the live
+        price, when the caller has just fetched it.
         """
         now = self._now()
-        price = None
         if reference is None:
             try:
-                if record.is_late:
-                    reference = await self.market.price_at(record.signal.pair, record.posted_at)
-                else:
-                    reference = price = await self.market.price(record.signal.pair)
+                reference = await self.market.price_when_posted(
+                    record.signal.pair, record.posted_at, late=record.is_late)
+                if not record.is_late:
+                    price = reference   # it is the live price: no need to ask Bitunix twice
             except MarketError:
                 pass   # not listed, or Bitunix is unreachable: the card will say so
         ttl = timedelta(minutes=self.store.settings["CARD_TTL_MIN"])
@@ -486,6 +490,35 @@ class ControlBot:
             await self._close(card, CardStatus.EXPIRED, card.expires_at)
             return None
         return card
+
+    async def signal_edited(self, signal_id: int, *, reference: Decimal | None = None,
+                            new_reference: bool = False) -> int:
+        """The channel edited the post behind a signal: redraw its waiting cards with the new values.
+
+        The owner's own edits on the card stay. `new_reference` replaces the
+        card's price at the time of the post with `reference`, for an edit
+        that changed the pair. Returns how many cards were redrawn.
+        """
+        count = 0
+        async with self._lock:
+            for card in await self.store.cards_for_signal(signal_id):
+                card = await self._waiting_card(card.id)
+                if card is None:
+                    continue
+                if new_reference:
+                    card = replace(card, reference=reference)
+                self._warned.pop(card.id, None)   # the plan changed, so an earlier warning no longer covers it
+                card = await self._show(await self._look(card))
+                await self.reply_to_card(card, "The channel edited this post. The card above now shows the new values.")
+                log.info("Card %d redrawn after the post was edited", card.id)
+                count += 1
+        return count
+
+    async def reply_to_card(self, card: Card, text: str) -> None:
+        """Send the owner a message that hangs under a card."""
+        reply = (ReplyParameters(message_id=card.message_id, allow_sending_without_reply=True)
+                 if card.message_id else None)
+        await self.say(text, reply_parameters=reply)
 
     def _extended(self, card: Card) -> Card:
         """The card with its time to live started again: the owner is working on it."""
@@ -751,6 +784,8 @@ class ControlBot:
             ("Trading: <b>PAUSED</b>. Nothing executes until /resume."
              if await self.store.is_paused() else "Trading: on"),
             f"Auto mode: {auto}",
+            "Channel: " + (escape(f"{self.channel_name or 'the signal channel'}, {self.channel_status}")
+                           if self.channel_status else "not watched (the listener is off)"),
             f"Open positions and orders: {len(positions)} of {settings['MAX_OPEN_POSITIONS']}"
             + (f" ({pairs})" if pairs else ""),
             f"Cards waiting: {len(await self.store.waiting_cards())}",
@@ -856,7 +891,8 @@ class ControlBot:
         trades = await self.store.all_trades()
         stamp = self._now().strftime("%Y%m%d_%H%M")
         files = [
-            (f"kestrel_signals_{stamp}.csv", signals_csv(signals), f"Signals: {len(signals)}"),
+            (f"kestrel_signals_{stamp}.csv", signals_csv(signals, await self.store.price_ranges()),
+             f"Signals: {len(signals)}"),
             (f"kestrel_trades_{stamp}.csv", trades_csv(trades),
              f"Trades of both books: {len(trades)}. The signal_id column links to the signals file."),
         ]

@@ -117,6 +117,36 @@ async def test_an_order_is_refused_if_the_price_ran_past_the_stop_meanwhile(tmp_
         assert await env.broker.positions() == []
 
 
+async def test_a_trade_can_be_opened_as_of_an_earlier_moment(tmp_path, bitunix):
+    async with paper(tmp_path, bitunix, eth="1950") as env:
+        posted = START - timedelta(hours=2)
+        plan = await plan_for(env, ETH_LONG, price=D("2000"))
+        trade = await env.broker.open(plan, book=Book.BASELINE, at=posted, price=D("2000"))
+        assert (trade.status, trade.fill_price, trade.opened_at) == (TradeStatus.OPEN, D("2000"), posted)
+        assert trade.created_at == trade.checked_at == posted
+        assert bitunix.count("/api/v1/futures/market/tickers") == 0   # the live price (1950) was never used
+
+
+async def test_a_trade_opened_as_of_earlier_has_the_time_since_replayed(tmp_path, bitunix):
+    async with paper(tmp_path, bitunix, eth="1950") as env:
+        posted = START - timedelta(hours=2)
+        trade = await env.broker.open(await plan_for(env, ETH_LONG, price=D("2000")),
+                                      book=Book.BASELINE, at=posted, price=D("2000"))
+        bitunix.add_candle("ETHUSDT", posted + 30 * MINUTE, low=1880, high=1990)   # through the stop, then back
+        await env.broker.check()
+        closed = await env.store.get_trade(trade.id)
+        assert (closed.exit_reason, closed.closed_at) == (ExitReason.SL, posted + 31 * MINUTE)
+
+
+async def test_an_earlier_moment_needs_its_price_and_the_other_way_round(tmp_path, bitunix):
+    async with paper(tmp_path, bitunix) as env:
+        plan = await plan_for(env, ETH_LONG)
+        with pytest.raises(ValueError):
+            await env.broker.open(plan, at=START)
+        with pytest.raises(ValueError):
+            await env.broker.open(plan, price=D("2000"))
+
+
 async def test_a_zero_quantity_is_refused(tmp_path, bitunix):
     async with paper(tmp_path, bitunix) as env:
         plan = replace(await plan_for(env, ETH_LONG), quantity=D("0"))

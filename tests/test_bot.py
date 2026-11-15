@@ -862,6 +862,7 @@ async def test_status(tmp_path, bitunix):
             "<b>Mode: PAPER</b> (no real orders)",
             "Trading: on",
             "Auto mode: off",
+            "Channel: not watched (the listener is off)",
             "Open positions and orders: 1 of 3 (ETHUSDT)",
             "Cards waiting: 1",
             "Free balance: 95.19 USDT",
@@ -873,7 +874,7 @@ async def test_status(tmp_path, bitunix):
         await env.phone.send("/status")
         lines = env.telegram.last.splitlines()
         assert lines[1] == "Trading: <b>PAUSED</b>. Nothing executes until /resume."
-        assert lines[3] == "Open positions and orders: 0 of 3"
+        assert lines[4] == "Open positions and orders: 0 of 3"
         assert lines[-2:] == ["Free balance: 98.77 USDT", "Result today: -1.23 USDT"]
 
 
@@ -1001,7 +1002,7 @@ async def test_export_sends_the_signals_and_the_trades_as_two_files(tmp_path, bi
         header, row = signals.splitlines()
         assert header.startswith("signal_id,source,channel_id,message_id,posted_at_utc")
         assert row == ("1,manual,,,2026-11-14 12:00:00,2026-11-14 12:00:00,no,ETHUSDT,LONG,no,no,market,"
-                       ",,,2100,1900,5,,ETH long entry cmp tp 2100 sl 1900 lev 5")
+                       ",,,2100,1900,5,,,,,,,,,,,,ETH long entry cmp tp 2100 sl 1900 lev 5")
         header, row = trades.splitlines()
         assert header.startswith("trade_id,signal_id,book,mode,status,pair,direction")
         assert row.startswith("1,1,owner,paper,open,ETHUSDT,LONG,5,0.012,market,,2100,1900,4.8,")

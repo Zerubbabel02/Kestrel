@@ -99,6 +99,8 @@ Ake 🔥🥷🔥
 ```
 This is an update about an existing call. If it mentions a pair with an open position, forward it to the owner as an info message. Do not act on it.
 
+An update may also name no pair at all and repeat the exact TP or SL of an open trade, as `tests/samples/real/update_check_profit.txt` (`Tp 0.5`, `Sl 0.09200`) and `update_20000_hit.txt` (`Tp 0.6`) do. Forward such a post as an info message too, matched to that trade. Do not act on it. (Added by the owner for Milestone 4.)
+
 ```
 Should I continue cooking 👨‍🍳 @all
 Sign Bitunix all traders

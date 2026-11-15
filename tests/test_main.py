@@ -1,4 +1,5 @@
-"""Command-line tests: `plan` and `check`, with Bitunix played by FakeBitunix."""
+"""Command-line tests: `plan`, `check`, `run` and `login`, with Bitunix played by FakeBitunix
+and Telegram by FakeTelegram (the control bot) and FakeClient (the listener)."""
 
 import asyncio
 import signal
@@ -8,6 +9,8 @@ import httpx
 import pytest
 from aiogram.exceptions import TelegramUnauthorizedError
 from aiogram.methods import GetUpdates, SendMessage
+from telethon import errors as telegram_errors
+from telethon.tl.types import User
 
 import kestrel.main as cli
 from kestrel import config
@@ -16,6 +19,7 @@ from kestrel.market import Market
 from kestrel.store import Store
 
 from conftest import SAMPLES, FakeTelegram
+from test_listener import FakeClient, channel_entity
 
 AKE = str(SAMPLES / "real" / "signal_ake.txt")
 ETH_20X = str(SAMPLES / "real" / "signal_eth_20x.txt")
@@ -178,7 +182,8 @@ def test_check_reports_bitunix_and_the_settings(run):
     assert code == 0
     assert "No clashes between the settings." in output
     assert "reachable, 6 USDT pairs listed" in output          # the six recorded in the fixtures
-    assert "schema version 4" in output
+    assert "schema version 5" in output
+    assert "Listener: off, it needs TG_API_ID, TG_API_HASH, CHANNEL in .env" in output
     assert "Control bot: cannot start yet, needs TG_BOT_TOKEN and OWNER_ID" in output
 
 
@@ -269,3 +274,131 @@ def test_run_explains_a_token_telegram_refuses(run, telegram):
     code, output = run("run")                          # the very first call to Telegram is refused
     assert code == 1 and "Telegram refused TG_BOT_TOKEN." in output
     assert "Kestrel stopped." not in output
+
+
+# --------------------------------------------------------------------------
+# The listener: run, login and check
+# --------------------------------------------------------------------------
+
+LISTENER_SECRETS = Secrets(tg_api_id=12345, tg_api_hash="0" * 32, channel="wilsonspace",
+                           tg_bot_token="123456:TEST", owner_id=42)
+
+
+class LoginClient(FakeClient):
+    """FakeClient, plus what `login` uses: start() runs the questions, get_me() says who logged in."""
+
+    def __init__(self, *args, refuse=None, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.refuse = refuse
+        self.answers = {}
+
+    async def start(self, *, phone, code_callback, password):
+        self.answers["phone"] = phone()
+        if self.refuse:
+            raise self.refuse
+        self.answers["code"] = code_callback()
+        self.authorized = True
+
+    async def get_me(self):
+        return User(id=7, is_self=True, first_name="Tester", username="tester")
+
+
+@pytest.fixture
+def listener_client(run, monkeypatch, tmp_path):
+    """The listener's .env values filled in, a saved login, and a fake Telegram behind it."""
+    session = tmp_path / "kestrel_listener.session"
+    session.write_text("login")
+    monkeypatch.setattr(config, "SESSION_FILE", session)
+    monkeypatch.setattr(cli, "load_secrets", lambda: LISTENER_SECRETS)
+    client = LoginClient()
+    monkeypatch.setattr(cli, "open_listener_client", lambda secrets: client)
+    return client
+
+
+def test_check_reports_a_listener_that_works(run, listener_client):
+    code, output = run("check")
+    assert code == 0
+    assert "Listener: logged in, channel WILSON SPACE (joined)" in output
+    assert "wilsonspace" not in output and "12345" not in output        # values are never printed
+
+
+def test_check_fails_when_the_saved_login_no_longer_works(run, listener_client):
+    listener_client.authorized = False
+    code, output = run("check")
+    assert code == 1 and "Listener: the saved login no longer works. Run: python -m kestrel login" in output
+
+
+def test_check_says_when_the_account_has_not_joined_the_channel(run, listener_client):
+    listener_client.entity = channel_entity(left=True)
+    code, output = run("check")
+    assert code == 1 and "(not joined yet: join it with that account)" in output
+
+
+def test_check_says_how_to_log_the_listener_in(run, listener_client, monkeypatch, tmp_path):
+    monkeypatch.setattr(config, "SESSION_FILE", tmp_path / "none.session")
+    code, output = run("check")
+    assert code == 0
+    assert "Listener: off, its account is not logged in yet. Run: python -m kestrel login" in output
+
+
+def test_login_asks_the_questions_and_names_the_account_and_the_channel(run, listener_client, monkeypatch):
+    answers = iter(["123456:ABC-a-bot-token", "+2348000000000", "12345"])
+    monkeypatch.setattr("builtins.input", lambda prompt: next(answers))
+    code, output = run("login")
+    assert code == 0
+    assert "That looks like a bot token." in output                    # asked again for a phone number
+    assert listener_client.answers == {"phone": "+2348000000000", "code": "12345"}
+    assert "Logged in as Tester (@tester)." in output
+    assert "The channel is WILSON SPACE." in output
+    assert "Two-Step Verification" in output and "Next: python -m kestrel run" in output
+    assert listener_client.is_connected() is False                      # it hung up when done
+
+
+def test_login_says_when_the_account_has_not_joined_the_channel(run, listener_client, monkeypatch):
+    listener_client.entity = channel_entity(left=True)
+    monkeypatch.setattr("builtins.input", lambda prompt: "+2348000000000")
+    code, output = run("login")
+    assert code == 0 and "This account has not joined it yet." in output
+
+
+def test_login_explains_a_refusal(run, listener_client, monkeypatch):
+    listener_client.refuse = telegram_errors.PhoneNumberInvalidError(request=None)
+    monkeypatch.setattr("builtins.input", lambda prompt: "+1")
+    code, output = run("login")
+    assert code == 1 and "Telegram refused the login" in output
+
+
+def test_login_needs_the_api_id_and_hash(run):
+    code, output = run("login")
+    assert code == 1
+    assert "Cannot log in: Missing in .env: TG_API_ID, TG_API_HASH" in output
+
+
+class CtrlCWhenWatching(CtrlCTelegram):
+    """Presses Ctrl+C only once the listener has said that it is watching the channel."""
+
+    async def make_request(self, bot, method, timeout=None):
+        if isinstance(method, GetUpdates):
+            for _ in range(300):
+                if any("Watching" in text for text in self.texts):
+                    break
+                await asyncio.sleep(0.01)
+        return await super().make_request(bot, method, timeout)
+
+
+def test_run_reads_the_channel_once_the_bot_is_up(run, listener_client, monkeypatch):
+    telegram = CtrlCWhenWatching()
+    monkeypatch.setattr(cli, "open_telegram", lambda: telegram)
+    code, output = run("run")
+    assert code == 0
+    assert "The listener will read the channel once the control bot is up." in output
+    assert telegram.texts[0].startswith("<b>Kestrel started in PAPER mode.</b>")   # the hello comes first
+    assert telegram.texts[1] == "👂 Watching WILSON SPACE."
+    assert listener_client.is_connected() is False                                # hung up on the way out
+    assert "Kestrel stopped." in output
+
+
+def test_run_says_why_the_channel_is_not_read(run, telegram):
+    code, output = run("run")
+    assert code == 0
+    assert "The channel is not being read: it needs TG_API_ID, TG_API_HASH, CHANNEL in .env" in output

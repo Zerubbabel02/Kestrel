@@ -1,7 +1,8 @@
-# Milestones 1 to 3. Milestone 4 adds telethon, when the listener first needs it.
+# Milestones 1 to 4.
 aiosqlite>=0.22,<1
 python-dotenv>=1.2,<2
 httpx>=0.28,<1        # the HTTP client for Bitunix's public market data
 aiogram>=3.31,<4      # the control bot (Telegram Bot API)
+telethon>=1.45,<2     # the listener: reads the channel as a Telegram user
 tzdata>=2026.1        # timezone data; Windows does not ship its own
 pytest>=9,<10

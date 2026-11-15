@@ -5,7 +5,7 @@ from decimal import Decimal as D
 import pytest
 
 from kestrel.models import Direction, EntryKind
-from kestrel.parser import mentioned_pairs, normalize_pair, parse_post, stated_parts
+from kestrel.parser import mentioned_pairs, names_a_pair, normalize_pair, parse_post, stated_levels, stated_parts
 
 
 def signal_from(text, known_symbols=None):
@@ -541,3 +541,35 @@ def test_stated_parts_never_guesses_between_two_coins():
     assert stated_parts("ake/usdt and eth tp 0.4", known) == ("AKEUSDT", None)   # written in full wins
     assert stated_parts("doge tp 0.4", known) == (None, None)                    # not a coin Bitunix lists
     assert stated_parts("doge/usdt tp 0.4", known) == ("DOGEUSDT", None)         # in full: the card will say so
+
+
+# --------------------------------------------------------------------------
+# Update posts: the levels they repeat
+# --------------------------------------------------------------------------
+
+def test_an_update_that_names_no_pair_still_gives_its_levels(sample):
+    text = sample("real/update_check_profit.txt")
+    assert stated_levels(text) == ((D("0.5"),), D("0.092"))   # "Sl 0.09200" is the same price as 0.092
+    assert names_a_pair(text) is False
+
+
+def test_an_update_with_a_take_profit_only(sample):
+    text = sample("real/update_20000_hit.txt")
+    assert stated_levels(text) == ((D("0.6"),), None)          # the "20,000%" is not a level
+    assert names_a_pair(text) is False
+
+
+def test_a_post_with_no_levels_gives_none(sample):
+    assert stated_levels(sample("real/promo_whales.txt")) == ((), None)
+
+
+@pytest.mark.parametrize("text, named", [
+    ("Ake/usdt tp hit 🔥", True),
+    ("AKEUSDT smashed it", True),
+    ("$AKE flying", True),
+    ("Ake 🔥🥷🔥", False),             # a bare coin name is too weak to count
+    ("Check out your profit", False),
+    ("", False),
+])
+def test_whether_a_post_writes_out_a_pair(text, named):
+    assert names_a_pair(text) is named

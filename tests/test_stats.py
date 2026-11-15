@@ -10,12 +10,21 @@ from kestrel.models import (
     Direction,
     EntryKind,
     ExitReason,
+    PriceRange,
     Signal,
     SignalRecord,
     Trade,
     TradeStatus,
 )
-from kestrel.stats import SMALL_SAMPLE, Summary, signals_csv, stats_text, summarise, trades_csv
+from kestrel.stats import (
+    SMALL_SAMPLE,
+    Summary,
+    best_and_worst,
+    signals_csv,
+    stats_text,
+    summarise,
+    trades_csv,
+)
 
 OPENED = datetime(2026, 11, 14, 9, 30, tzinfo=timezone.utc)
 
@@ -153,7 +162,9 @@ def test_the_signals_file_has_one_row_per_signal_and_keeps_the_post_whole():
         "posted_at_utc": "2026-11-14 09:30:05", "detected_at_utc": "2026-11-14 09:33:00", "late": "yes",
         "pair": "AKEUSDT", "direction": "LONG", "pair_inferred": "no", "direction_inferred": "yes",
         "entry_kind": "range", "entry_price": "0.00265", "entry_low": "0.0026", "entry_high": "0.0027",
-        "take_profits": "0.4 0.5", "stop_loss": "0.002", "leverage": "5", "amount": "", "text": post,
+        "take_profits": "0.4 0.5", "stop_loss": "0.002", "leverage": "5", "amount": "", "post_price": "",
+        "baseline": "", "best_24h": "", "worst_24h": "", "best_24h_pct": "", "worst_24h_pct": "",
+        "best_72h": "", "worst_72h": "", "best_72h_pct": "", "worst_72h_pct": "", "text": post,
     }
     assert (second["source"], second["channel_id"], second["entry_kind"], second["take_profits"]) == (
         "manual", "", "", "")
@@ -183,5 +194,36 @@ def test_an_empty_export_is_still_a_file_with_its_header():
     assert signals_csv([]).splitlines() == [
         "signal_id,source,channel_id,message_id,posted_at_utc,detected_at_utc,late,pair,direction,"
         "pair_inferred,direction_inferred,entry_kind,entry_price,entry_low,entry_high,take_profits,"
-        "stop_loss,leverage,amount,text"]
+        "stop_loss,leverage,amount,post_price,baseline,best_24h,worst_24h,best_24h_pct,worst_24h_pct,"
+        "best_72h,worst_72h,best_72h_pct,worst_72h_pct,text"]
     assert len(trades_csv([]).splitlines()) == 1
+
+
+def a_channel_record(direction=Direction.LONG, post_price=D("2000")) -> SignalRecord:
+    return SignalRecord(id=8, source="channel", channel_id=-100123, message_id=90, posted_at=OPENED,
+                        detected_at=OPENED, edited_at=None, is_late=False, raw_text="x",
+                        signal=Signal("ETHUSDT", direction), post_price=post_price, baseline="opened")
+
+
+def test_best_and_worst_are_seen_from_the_direction_of_the_signal():
+    price_range = PriceRange(8, 24, high=D("2100"), low=D("1950"))
+    assert best_and_worst(a_channel_record(), price_range) == [D("2100"), D("1950"), D("5.00"), D("-2.50")]
+    assert best_and_worst(a_channel_record(Direction.SHORT), price_range) == [
+        D("1950"), D("2100"), D("2.50"), D("-5.00")]
+
+
+def test_best_and_worst_without_a_post_price_or_without_prices():
+    price_range = PriceRange(8, 24, high=D("2100"), low=D("1950"))
+    assert best_and_worst(a_channel_record(post_price=None), price_range) == [D("2100"), D("1950"), None, None]
+    assert best_and_worst(a_channel_record(), PriceRange(8, 24, None, None)) == [None, None, None, None]
+    assert best_and_worst(a_channel_record(), None) == [None, None, None, None]
+
+
+def test_the_signals_file_carries_the_ledger_columns():
+    ranges = {(8, 24): PriceRange(8, 24, D("2100"), D("1950")), (8, 72): PriceRange(8, 72, D("2300"), D("1800"))}
+    [row] = read(signals_csv([a_channel_record()], ranges))
+    assert (row["post_price"], row["baseline"]) == ("2000", "opened")
+    assert (row["best_24h"], row["worst_24h"], row["best_24h_pct"], row["worst_24h_pct"]) == (
+        "2100", "1950", "5", "-2.5")
+    assert (row["best_72h"], row["worst_72h"], row["best_72h_pct"], row["worst_72h_pct"]) == (
+        "2300", "1800", "15", "-10")
