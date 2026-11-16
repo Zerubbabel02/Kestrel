@@ -21,6 +21,7 @@ import pytest
 
 from kestrel.brokers import bitunix as live
 from kestrel.brokers.base import BrokerError
+from kestrel.cards import percent, return_pct
 from kestrel.brokers.bitunix import (
     BitunixClient,
     BitunixError,
@@ -632,6 +633,43 @@ async def test_trade_5_can_then_be_closed(tmp_path, bitunix, exchange):
         assert exchange.sent(live.FLASH_CLOSE_PATH) == [{"positionId": FIRST_POSITION}]
         assert done.status is TradeStatus.CLOSED and done.exit_reason is ExitReason.MANUAL
         assert done.exit_price == D("0.96")
+
+
+async def test_the_result_of_trade_5_is_bitunix_own_position_pnl(tmp_path, bitunix, exchange):
+    """The Close now test of trade 5 (16 Nov 2026), closed by hand at 0.9437. Bitunix showed a Position PnL
+    of -0.037486 USDT, ROI -3.89%: (0.9437 - 0.9613) x 2 = -0.0352, minus the open fee 0.00115356 and the
+    close fee 0.00113244. Its history's realizedPNL already holds both fees; Kestrel had taken them off a
+    second time (-0.039772, -4.13%)."""
+    as_on_the_first_test(bitunix, exchange)
+    async with account(tmp_path, bitunix, exchange) as env:
+        env.clock.now = datetime(2026, 11, 16, 15, 5, tzinfo=timezone.utc)
+        await trade_5(env)
+        await env.broker.check(startup=True)
+        # Closed in the app, by the owner. Bitunix's history row, with the figures it showed for trade 5:
+        exchange.positions.clear()
+        exchange.tpsl.clear()
+        exchange.history.append({
+            "positionId": FIRST_POSITION, "symbol": "XRPUSDT", "maxQty": "2", "entryPrice": "0.9613",
+            "closePrice": "0.9437", "liqQty": "0", "side": "BUY", "marginMode": "ISOLATION", "positionMode": "HEDGE",
+            "leverage": 2, "fee": "-0.002286", "funding": "0", "realizedPNL": "-0.037486", "liqPrice": "0.485",
+            "ctime": "1794841233000", "mtime": "1794842100000",
+        })
+        [done] = await env.broker.check()
+        assert done.pnl == D("-0.037486")                 # Bitunix's own Position PnL, fees counted once
+        assert percent(return_pct(done)) == "−3.89%"      # the ROI Bitunix showed
+        assert (done.exit_price, done.exit_reason) == (D("0.9437"), ExitReason.MANUAL)
+        assert (done.entry_fee, done.exit_fee) == (D("0.001154"), D("0.001132"))   # the 0.002286 split in two
+
+
+async def test_a_close_through_kestrel_gives_the_same_result(tmp_path, bitunix, exchange):
+    as_on_the_first_test(bitunix, exchange)
+    async with account(tmp_path, bitunix, exchange) as env:
+        env.clock.now = datetime(2026, 11, 16, 15, 5, tzinfo=timezone.utc)
+        await trade_5(env)
+        await env.broker.check(startup=True)
+        bitunix.prices["XRPUSDT"] = "0.9437"
+        done = await env.broker.close("XRPUSDT")          # ✋ Close now: the fake charges Bitunix's 0.06%
+        assert done.pnl == D("-0.037486") and percent(return_pct(done)) == "−3.89%"
 
 
 async def test_nothing_is_asked_of_bitunix_while_no_live_trade_runs(tmp_path, bitunix, exchange):

@@ -195,8 +195,10 @@ class FakeExchange:
     real ones seen on the first live test (16 Nov 2026,
     tests/fixtures/bitunix/live_first_test.json) where those differ from the
     docs: a position's side is BUY or SELL, times are text, fees on positions
-    are negative, and the TP and the SL sent with an order come back as two
-    separate TP/SL rows, each with the other price empty. Like Bitunix, it refuses a request whose signature is
+    are negative, the TP and the SL sent with an order come back as two
+    separate TP/SL rows, each with the other price empty, and a closed
+    position's realizedPNL is its whole Position PnL, both fees in it (the
+    Close now test of trade 5, 16 Nov 2026). The funding is put in it too. Like Bitunix, it refuses a request whose signature is
     wrong, whose timestamp is more than a minute off, or whose JSON body has
     spaces in it. The signature is checked here from the docs' recipe, not with
     Kestrel's own `sign`, so a mistake there cannot hide.
@@ -473,15 +475,17 @@ class FakeExchange:
         qty, entry = D(position["qty"]), D(position["avgOpenPrice"])
         sign = 1 if position["side"] == "BUY" else -1
         exit_fee = D(0) if liquidated else qty * price * self.FEE
-        realized = -D(position["margin"]) if liquidated else (price - entry) * qty * sign
+        moved = -D(position["margin"]) if liquidated else (price - entry) * qty * sign
+        paid = D(position["fee"]) - exit_fee        # negative: both fees
+        realized = moved + paid + funding           # Bitunix's Position PnL
         self.history.append({
             "positionId": position_id, "symbol": position["symbol"], "maxQty": str(qty), "entryPrice": str(entry),
             "closePrice": str(price), "liqQty": str(qty) if liquidated else "0", "side": position["side"],
             "marginMode": "ISOLATION", "positionMode": position["positionMode"], "leverage": position["leverage"],
-            "fee": str(D(position["fee"]) - exit_fee), "funding": str(funding), "realizedPNL": str(realized),
+            "fee": str(paid), "funding": str(funding), "realizedPNL": str(realized),
             "liqPrice": position["liqPrice"], "ctime": position["ctime"], "mtime": str(self._ms()),
         })
-        self.available += D(position["margin"]) + realized - exit_fee + funding
+        self.available += D(position["margin"]) + moved - exit_fee + funding
         self.tpsl = {key: order for key, order in self.tpsl.items() if order["positionId"] != position_id}
 
     def trigger(self, position_id: str, kind: str) -> None:

@@ -712,6 +712,9 @@ class LiveBroker:
         total_fee = abs(_dec(row.get("fee")))
         entry_fee = trade.entry_fee if trade.entry_fee is not None else Decimal(0)
         exit_price = _dec(row.get("closePrice")) or None
+        # Bitunix's own figures, kept in the log: they show whether its realised PnL holds the funding too.
+        log.info("Bitunix's result for %s (trade %d): realizedPNL %s, fee %s, funding %s", trade.pair, trade.id,
+                 row.get("realizedPNL"), row.get("fee"), row.get("funding"))
         done = replace(
             trade, status=TradeStatus.CLOSED, checked_at=now,
             closed_at=_time(row.get("mtime")) or now,
@@ -719,8 +722,11 @@ class LiveBroker:
             exit_price=exit_price, entry_fee=money(entry_fee),
             exit_fee=money(max(Decimal(0), total_fee - entry_fee)),
             exit_reason=self._exit_reason(trade, row, exit_price),
-            # Bitunix's realised result leaves out the fees and the funding.
-            pnl=money(_dec(row.get("realizedPNL")) - total_fee + _dec(row.get("funding"))),
+            # The result is Bitunix's realised PnL as it stands: its own Position PnL, with both fees already
+            # in it, although the docs say it leaves them out. Trade 5 of the first live test showed it
+            # (16 Nov 2026): -0.037486 = (0.9437 - 0.9613) x 2 minus both fees. Nothing is taken off again.
+            # The funding is taken to be in it as well; trade 5 had none, so that is not proven yet.
+            pnl=money(_dec(row.get("realizedPNL"))),
         )
         if done.opened_at is None:
             done = replace(done, opened_at=_time(row.get("ctime")) or trade.created_at)

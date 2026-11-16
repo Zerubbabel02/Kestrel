@@ -400,7 +400,8 @@ class ControlBot:
         night = f"auto on, {window_text(settings)}" if settings["AUTO_ENABLED"] else "auto off"
         lines = [
             f"<b>Kestrel started in {self.broker.mode.upper()} mode.</b>",
-            *tree([("Open", f"{len(positions)} positions and orders"),
+            *tree([("Open", f"{len(positions) + len(live_open)} positions and orders"
+                            + (f" ({len(live_open)} live)" if live_open else "")),
                    ("Waiting", f"{len(waiting)} card" + ("" if len(waiting) == 1 else "s")),
                    ("Night", night)]),
             "Anything you sent while it was off was not acted on.",

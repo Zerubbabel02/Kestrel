@@ -1543,6 +1543,8 @@ async def test_card_4_of_the_first_live_test_shows_the_open_trade_after_the_fix(
         phone = Phone(control, env.telegram, env.clock)
         await control.start()
         try:
+            # The hello counts the live trade that still runs (it said "0 positions and orders" on the day).
+            assert "<code>├ Open     </code>1 positions and orders (1 live)" in env.telegram.last.splitlines()
             await live.check(startup=True)             # the watcher's first look
             assert [path for method, path, _ in exchange.requests[asked:] if method == "POST"] == []   # no SL, no close
             assert phone.buttons(card) == OPEN_BUTTONS and "📈 <b>Open</b>" in phone.text(card)
@@ -1554,11 +1556,15 @@ async def test_card_4_of_the_first_live_test_shows_the_open_trade_after_the_fix(
                                          "• XRPUSDT LONG: open on Bitunix, its stop loss is in place.")
             assert not any("did not open" in text for text in env.telegram.texts)
 
-            bitunix.prices["XRPUSDT"] = "0.96"         # and Close now works on it, in paper mode
+            bitunix.prices["XRPUSDT"] = "0.9437"       # and Close now works on it, in paper mode, as on the day
             await phone.tap("Close now", card)
             await phone.tap("Yes, close it", env.telegram.sent[-1])
             assert exchange.sent(live_module.FLASH_CLOSE_PATH) == [{"positionId": "2226648834554673980"}]
-            assert phone.buttons(card) == [] and isinstance(env.pictures[-1].picture, ResultPicture)
+            assert phone.buttons(card) == []
+            result = env.pictures[-1].picture           # Bitunix showed -0.037486 USDT, ROI -3.89%
+            assert isinstance(result, ResultPicture) and result.big == "−3.89%"
+            [closed] = await env.store.closed_trades(Book.OWNER, mode="live")
+            assert closed.pnl == D("-0.037486")
         finally:
             await control.stop()
             await client.close()
