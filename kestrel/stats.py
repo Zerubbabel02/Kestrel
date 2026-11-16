@@ -16,8 +16,9 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from decimal import Decimal
 
+from .cards import money, tree
 from .ledger import RANGE_HOURS
-from .models import Direction, PriceRange, SignalRecord, Trade, TradeStatus, plain, signed
+from .models import Direction, PriceRange, SignalRecord, Trade, TradeStatus, plain
 
 # With fewer closed trades than this, /stats says that the sample is small.
 # It is a rule of thumb, not a setting from the brief.
@@ -68,26 +69,30 @@ def summarise(trades: Iterable[Trade]) -> Summary:
     )
 
 
-def _book_lines(title: str, summary: Summary, still_open: int) -> list[str]:
+def _book_lines(title: str, note: str, summary: Summary, still_open: int) -> list[str]:
+    """One book: its number of closed trades in the heading, then its results as a tree."""
     count = "1 closed trade" if summary.closed == 1 else f"{summary.closed} closed trades"
     lines = [f"<b>{title}: {count}</b>"]
+    if note:
+        lines.append(f"<i>{note}</i>")
+    rows = []
     if summary.closed:
         even = summary.closed - summary.wins - summary.losses
         record = f"{summary.wins} won, {summary.losses} lost"
         if even:
             record += f", {even} broke even"
-        lines += [
-            f"{record} (win rate {plain(summary.win_rate.quantize(Decimal(1)))}%)",
-            f"Average win: {signed(summary.average_win) if summary.average_win is not None else 'none yet'}",
-            f"Average loss: {signed(summary.average_loss) if summary.average_loss is not None else 'none yet'}",
-            f"Total: {signed(summary.total)} after fees",
-            f"Expectancy: {signed(summary.expectancy)} per trade",
-            "Ended: " + ", ".join(f"{number} {EXIT_NAMES.get(reason, reason)}"
-                                  for reason, number in sorted(summary.exits.items())),
+        rows += [
+            ("Record", f"{record} (win rate {plain(summary.win_rate.quantize(Decimal(1)))}%)"),
+            ("Avg win", money(summary.average_win) if summary.average_win is not None else "none yet"),
+            ("Avg loss", money(summary.average_loss) if summary.average_loss is not None else "none yet"),
+            ("Total", f"{money(summary.total)} after fees"),
+            ("Expectancy", f"{money(summary.expectancy)} per trade"),
+            ("Ended", ", ".join(f"{number} {EXIT_NAMES.get(reason, reason)}"
+                                for reason, number in sorted(summary.exits.items()))),
         ]
     if still_open:
-        lines.append(f"Still open: {still_open}")
-    return lines
+        rows.append(("Still open", str(still_open)))
+    return lines + (tree(rows) if rows else [])
 
 
 def stats_text(
@@ -102,16 +107,16 @@ def stats_text(
 ) -> str:
     """The /stats message. The number of closed trades leads each book, because a small number says little."""
     lines = [
-        f"<b>Statistics ({mode.upper()})</b>",
+        f"📈 <b>Statistics</b> · <code>{mode.upper()}</code>",
         f"Signals: {channel_signals} from the channel, {manual_signals} manual",
         "",
-        *_book_lines("Your trades", owner, owner_open),
+        *_book_lines("Your trades", "", owner, owner_open),
         "",
-        *_book_lines("Baseline (every channel signal, default settings)", baseline, baseline_open),
+        *_book_lines("Baseline", "Every channel signal, traded with the default settings.", baseline, baseline_open),
     ]
     most = max(owner.closed, baseline.closed)
     if most < SMALL_SAMPLE:
-        lines += ["", f"Fewer than {SMALL_SAMPLE} closed trades is a small sample. "
+        lines += ["", f"⚠️ Fewer than {SMALL_SAMPLE} closed trades is a small sample. "
                       "These numbers say little yet."]
     return "\n".join(lines)
 

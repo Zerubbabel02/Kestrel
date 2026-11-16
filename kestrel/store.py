@@ -196,6 +196,13 @@ MIGRATIONS = [
     ALTER TABLE cards ADD COLUMN auto_note TEXT NOT NULL DEFAULT '';
     ALTER TABLE cards ADD COLUMN auto_executed INTEGER NOT NULL DEFAULT 0;
     """,
+    # Version 7: the UI redesign. A card is now sent as a photo with a caption,
+    # or as a plain text message when the picture could not be made or sent.
+    # `photo` says which, because the two are edited with different calls.
+    # Cards from before this version are text messages: 0 is right for them.
+    """
+    ALTER TABLE cards ADD COLUMN photo INTEGER NOT NULL DEFAULT 0;
+    """,
 ]
 
 
@@ -387,6 +394,7 @@ def _card_columns(card: Card) -> dict[str, Any]:
         "auto_at": _opt_time_text(card.auto_at),
         "auto_note": card.auto_note,
         "auto_executed": int(card.auto_executed),
+        "photo": int(card.photo),
     }
 
 
@@ -410,6 +418,7 @@ def _card(row: aiosqlite.Row) -> Card:
         auto_at=_opt_time(row["auto_at"]),
         auto_note=row["auto_note"],
         auto_executed=bool(row["auto_executed"]),
+        photo=bool(row["photo"]),
     )
 
 
@@ -700,6 +709,14 @@ class Store:
             "SELECT trade_id FROM cards WHERE auto_executed = 1 AND trade_id IS NOT NULL"
         ) as cursor:
             return {row["trade_id"] for row in await cursor.fetchall()}
+
+    async def card_for_trade(self, trade_id: int) -> Card | None:
+        """The card whose order became this trade. Its message follows the trade through its life."""
+        async with self._db.execute(
+            "SELECT * FROM cards WHERE trade_id = ? ORDER BY id DESC LIMIT 1", (trade_id,)
+        ) as cursor:
+            row = await cursor.fetchone()
+        return _card(row) if row else None
 
     async def cards_for_signal(self, signal_id: int) -> list[Card]:
         """Every card sent for this signal, oldest first."""

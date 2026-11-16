@@ -1,8 +1,9 @@
-# Milestones 1 to 4.
+# Milestones 1 to 7, and the UI redesign (step 1).
 aiosqlite>=0.22,<1
 python-dotenv>=1.2,<2
 httpx>=0.28,<1        # the HTTP client for Bitunix's public market data
 aiogram>=3.31,<4      # the control bot (Telegram Bot API)
 telethon>=1.45,<2     # the listener: reads the channel as a Telegram user
 tzdata>=2026.1        # timezone data; Windows does not ship its own
+pillow>=13.0,<14      # draws the pictures on the bot's messages; wheels for the Arm server too
 pytest>=9,<10

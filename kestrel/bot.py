@@ -7,7 +7,7 @@ whose ID is OWNER_ID. Everyone else is ignored without a reply.
 
 The life of a card:
 
-    open_card   the card is saved and sent, with its buttons
+    open_card   the card is saved and sent, as a picture with a caption and its buttons
     edit        a button asks for a value; the owner's next message is the answer
     approve     the guards run again at that moment, then the broker opens the trade
     reject      the card is closed
@@ -15,10 +15,16 @@ The life of a card:
     auto        a night card that nobody touched for AUTO_TIMEOUT_SEC is placed
                 by night auto mode, if every guard passes (see `auto.py`)
 
+Once its order is placed, the card's message follows the trade: its caption
+is edited to show the open position (with 🔄 Refresh and ✋ Close now), and
+then how it closed. A closed trade also gets a result picture of its own.
+
 Nothing in this file decides whether a trade is sound. `risk.assess` does
 that, each time a card is drawn and once more at the moment of Approve or of
 an auto-execution. Which cards may auto-execute is decided in `auto.py`.
-The words and the layout of a card are in `cards.py`.
+The words of every message are in `cards.py`, and the pictures are drawn
+in `picture.py`. A picture that cannot be drawn or sent is never a reason to
+lose a message: the same caption is then sent as plain text.
 """
 
 from __future__ import annotations
@@ -30,6 +36,7 @@ from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 from decimal import Decimal, InvalidOperation
 from html import escape
+from pathlib import Path
 
 from aiogram import Bot, Dispatcher, F, Router
 from aiogram.client.default import DefaultBotProperties
@@ -43,6 +50,7 @@ from aiogram.types import (
     ErrorEvent,
     InlineKeyboardButton,
     InlineKeyboardMarkup,
+    InputMediaPhoto,
     Message,
     ReplyParameters,
 )
@@ -50,15 +58,41 @@ from aiogram.types import (
 from .auto import Timers, held_note, hold_reasons, in_window, window_opened, window_text
 from .brokers.base import Broker, BrokerError
 from .cards import (
+    CAPTION_LIMIT,
     FIELDS,
+    SHARE_CAPTION,
     Button,
-    cancelled_text,
+    Desk,
     card_body,
     card_buttons,
     card_message,
-    closed_text,
-    opened_text,
+    close_buttons,
+    close_question,
+    edit_done,
+    edit_prompt,
+    night_picture,
+    pair_name,
     positions_text,
+    result_buttons,
+    result_caption,
+    result_event,
+    result_picture,
+    share_buttons,
+    share_picture_buttons,
+    share_question,
+    signal_picture,
+    start_buttons,
+    start_caption,
+    status_buttons,
+    status_caption,
+    status_picture,
+    trade_buttons,
+    trade_caption,
+    tree,
+    untradable,
+    visible_length,
+    why_text,
+    window_hours,
 )
 from .config import SETTINGS, setting_text
 from .market import MarketError
@@ -75,10 +109,10 @@ from .models import (
     Trade,
     TradeStatus,
     plain,
-    signed,
     usdt,
 )
 from .parser import normalize_pair, parse_post, stated_parts
+from .picture import Gallery, Picture, WelcomePicture, render
 from .risk import Assessment, assess, check_settings, day_start, load_account
 from .stats import signals_csv, stats_text, summarise, trades_csv
 from .store import Store, utcnow
@@ -102,37 +136,34 @@ STOPPED_BY_RESTART = ("🌙 The bot restarted while this card was counting down,
 STOPPED_BY_SWITCH = "🌙 Auto mode was switched off, so this card will not auto-execute. It waits for your answer."
 STOPPED_BY_LOSS = ("🌙 Auto mode switched itself off (DAILY_LOSS_LIMIT_USDT), so this card will not "
                    "auto-execute. It waits for your answer.")
+# What the Why ✱ pop-up adds when the tap stopped a countdown.
+WHY_STOPPED = "🌙 The timer stopped. This card now waits for your Approve."
 
 # The command menu Telegram shows when the owner types "/".
 MENU = [
-    ("status", "Mode, balance and open positions"),
-    ("positions", "Open positions and waiting orders"),
+    ("status", "Mode, balance and open trades"),
+    ("positions", "Open trades and waiting orders"),
+    ("close", "Stop a trade now: /close JCT"),
     ("trade", "Make a trade card yourself"),
-    ("close", "Close a position: /close AKE"),
-    ("stats", "Results so far"),
-    ("export", "CSV files of all signals and trades"),
-    ("settings", "Show every setting"),
-    ("set", "Change a setting: /set KEY value"),
-    ("pause", "Kill switch: nothing executes"),
-    ("resume", "Allow executions again"),
+    ("stats", "Your results so far"),
+    ("card", "A picture of a trade to share: /card JCT"),
     ("auto", "Night auto mode: /auto on or /auto off"),
+    ("pause", "Kill switch: nothing executes"),
+    ("resume", "Allow trades again"),
+    ("settings", "See every setting"),
+    ("set", "Change a setting: /set KEY value"),
     ("paper", "Switch to paper mode"),
     ("live", "Switch to live mode: /live confirm"),
-    ("cancel", "Drop the question the bot is asking"),
-    ("start", "What this bot does"),
+    ("export", "Your signals and trades as files"),
+    ("cancel", "Drop the question the bot asked"),
+    ("start", "Home screen and the list of commands"),
 ]
 
-_EDIT_PROMPTS = {
-    "amount": "Send the new amount in USDT, for example 10.",
-    "leverage": "Send the new leverage, for example 5.",
-    "entry": "Send the new entry price, or <code>market</code>.",
-    "tp": "Send the new take profit price.",
-    "sl": "Send the new stop loss price.",
-}
 _EDIT_NAMES = {"amount": "amount", "leverage": "leverage", "entry": "entry",
                "tp": "take_profit", "sl": "stop_loss"}   # button name -> field of Edits
 _DIRECTION_ANSWERS = {"long": Direction.LONG, "buy": Direction.LONG,
                       "short": Direction.SHORT, "sell": Direction.SHORT}
+_CARD_ACTIONS = ("approve", "reject", "edit", "why")   # buttons on a waiting card; any of them stops a countdown
 
 
 # --------------------------------------------------------------------------
@@ -176,6 +207,7 @@ class _EditQuestion:
 
     card_id: int
     field: str
+    prompt_id: int | None = None      # the question's message, which carries the Keep button
 
 
 @dataclass(frozen=True)
@@ -204,6 +236,15 @@ def _clip(text: str, limit: int = ALERT_LIMIT) -> str:
     return text if len(text) <= limit else text[: limit - 1].rstrip() + "…"
 
 
+def _card_event(card: Card) -> str:
+    """Which art a card gets: the night watch for a card that came in at night with auto mode on.
+
+    Such a card either counts down (`night`) or says why it waits (`auto_note`);
+    no daytime card has either.
+    """
+    return "night" if card.night or card.auto_note else "alert"
+
+
 # --------------------------------------------------------------------------
 # The bot
 # --------------------------------------------------------------------------
@@ -219,8 +260,11 @@ class ControlBot:
         broker: Broker,
         session: BaseSession | None = None,
         clock: Callable[[], datetime] = utcnow,
+        renderer: Callable[[Picture, Path], bytes] = render,
+        gallery: Gallery | None = None,
     ) -> None:
-        # `session` is how the bot reaches Telegram. Tests pass in a fake one.
+        # `session` is how the bot reaches Telegram. Tests pass in a fake one, and
+        # a quicker `renderer`.
         self.bot = Bot(token, session=session,
                        default=DefaultBotProperties(parse_mode="HTML", link_preview_is_disabled=True))
         self.dispatcher = Dispatcher()
@@ -228,11 +272,15 @@ class ControlBot:
         self.market = market
         self.broker = broker
         self.channel_name = ""             # shown on channel cards; the listener fills it in
+        self.channel_username = ""         # for links to the posts; empty for a private channel
         self.channel_status = ""           # for /status, e.g. "watching"; the listener keeps it up to date
         self.started = asyncio.Event()     # set once the bot is ready; the listener waits for it
+        self.gallery = gallery or Gallery()
+        self._renderer = renderer
         self._owner = owner_id
         self._now = clock                  # tests pass in a clock they can move
         self._lock = asyncio.Lock()        # one thing at a time changes a card
+        self._trade_lock = asyncio.Lock()  # one thing at a time redraws a trade, so the latest state wins
         self._question: _EditQuestion | _Draft | None = None
         # card ID -> the warnings the owner was shown on the first tap of Approve, and when.
         self._warned: dict[int, tuple[frozenset[str], datetime]] = {}
@@ -252,7 +300,7 @@ class ControlBot:
             "pause": self._cmd_pause, "resume": self._cmd_resume, "positions": self._cmd_positions,
             "close": self._cmd_close, "stats": self._cmd_stats, "export": self._cmd_export,
             "trade": self._cmd_trade, "live": self._cmd_live, "paper": self._cmd_paper,
-            "cancel": self._cmd_cancel,
+            "cancel": self._cmd_cancel, "card": self._cmd_card,
         }
         for name, handler in commands.items():
             router.message.register(handler, Command(name))
@@ -305,19 +353,20 @@ class ControlBot:
 
         positions = await self.broker.positions()
         waiting = await self.store.waiting_cards()
+        settings = self.store.settings
+        night = f"auto on, {window_text(settings)}" if settings["AUTO_ENABLED"] else "auto off"
         lines = [
             f"<b>Kestrel started in {self.broker.mode.upper()} mode.</b>",
-            f"Open positions and orders: {len(positions)}. Cards waiting: {len(waiting)}.",
+            *tree([("Open", f"{len(positions)} positions and orders"),
+                   ("Waiting", f"{len(waiting)} card" + ("" if len(waiting) == 1 else "s")),
+                   ("Night", night)]),
             "Anything you sent while it was off was not acted on.",
         ]
         if stopped:
-            lines.append(f"{stopped} night card(s) were counting down when the bot stopped. "
+            lines.append(f"🌙 {stopped} night card(s) were counting down when the bot stopped. "
                          "They will not auto-execute; they wait for Approve.")
         if await self.store.is_paused():
-            lines.append("Trading is paused. Send /resume to allow executions.")
-        settings = self.store.settings
-        if settings["AUTO_ENABLED"]:
-            lines.append(f"🌙 Night auto mode is on: {window_text(settings)}.")
+            lines.append("⏸️ Trading is paused. Send /resume to allow executions.")
         try:
             await self.say("\n".join(lines))
         except AiogramError as error:
@@ -361,6 +410,85 @@ class ControlBot:
         """Send the owner a message. The bot never writes to anyone else."""
         return await self.bot.send_message(self._owner, text, **options)
 
+    async def _send(self, text: str, buttons: list[list[Button]] | None = None,
+                    reply_to: int | None = None) -> Message:
+        """Send the owner a text message, with buttons, hanging under another message if `reply_to` is given."""
+        return await self.say(text, reply_markup=self._markup(buttons or []), reply_parameters=self._reply(reply_to))
+
+    @staticmethod
+    def _reply(message_id: int | None) -> ReplyParameters | None:
+        return ReplyParameters(message_id=message_id, allow_sending_without_reply=True) if message_id else None
+
+    async def _render(self, picture: Picture, event: str) -> bytes | None:
+        """Draw a picture with art for `event`, in a thread. None when it fails: the caller sends text instead."""
+        try:
+            art = self.gallery.pick(event)
+            return await asyncio.to_thread(self._renderer, picture, art)
+        except Exception:
+            log.exception("Could not draw the %s picture", event)
+            return None
+
+    async def _send_picture(self, picture: Picture, event: str, caption: str,
+                            buttons: list[list[Button]] | None = None,
+                            reply_to: int | None = None) -> tuple[Message, bool]:
+        """Send a picture with its caption. Returns the message, and whether it went out as a photo.
+
+        When the picture cannot be drawn or sent, the caption goes out as a
+        plain text message instead: no message is lost because of a picture.
+        """
+        markup, reply = self._markup(buttons or []), self._reply(reply_to)
+        # A caption Telegram would refuse on a photo goes out as text straight away (a text may be 4096).
+        data = await self._render(picture, event) if visible_length(caption) <= CAPTION_LIMIT else None
+        if data is not None:
+            try:
+                sent = await self.bot.send_photo(self._owner, BufferedInputFile(data, filename="kestrel.jpg"),
+                                                 caption=caption, reply_markup=markup, reply_parameters=reply)
+                return sent, True
+            except AiogramError as error:
+                log.warning("Could not send the %s picture (%s); sending its text alone", event, error)
+        return await self.say(caption, reply_markup=markup, reply_parameters=reply), False
+
+    async def _edit(self, chat_id: int, message_id: int, photo: bool, text: str,
+                    buttons: list[list[Button]]) -> bool:
+        """Change a message's caption (a photo) or text, and its buttons. False when Telegram refused."""
+        try:
+            if photo:
+                await self.bot.edit_message_caption(chat_id=chat_id, message_id=message_id, caption=text,
+                                                    reply_markup=self._markup(buttons))
+            else:
+                await self.bot.edit_message_text(text=text, chat_id=chat_id, message_id=message_id,
+                                                 reply_markup=self._markup(buttons))
+            return True
+        except AiogramError as error:
+            # The owner deleted the message, or Telegram is out of reach for a moment.
+            # "message is not modified" only means it already looks like this.
+            if "not modified" not in str(error):
+                log.warning("Could not redraw message %d: %s", message_id, error)
+            return False
+
+    async def _replace_picture(self, chat_id: int, message_id: int, picture: Picture, event: str, caption: str,
+                               buttons: list[list[Button]]) -> None:
+        """Swap a photo message's picture and caption. If the new picture fails, only the caption changes."""
+        data = await self._render(picture, event)
+        if data is not None:
+            try:
+                media = InputMediaPhoto(media=BufferedInputFile(data, filename="kestrel.jpg"), caption=caption)
+                await self.bot.edit_message_media(media=media, chat_id=chat_id, message_id=message_id,
+                                                  reply_markup=self._markup(buttons))
+                return
+            except AiogramError as error:
+                log.warning("Could not replace the %s picture (%s); changing the caption only", event, error)
+        await self._edit(chat_id, message_id, True, caption, buttons)
+
+    async def _delete(self, message) -> None:
+        """Delete one of the bot's messages, if Telegram still lets it."""
+        if message is None:
+            return
+        try:
+            await self.bot.delete_message(chat_id=message.chat.id, message_id=message.message_id)
+        except AiogramError as error:
+            log.info("Could not delete message %d: %s", message.message_id, error)
+
     async def _answer(self, query: CallbackQuery, text: str | None = None, alert: bool = False) -> None:
         """Answer a button tap. With `alert` the text is a pop-up the owner has to close."""
         try:
@@ -380,6 +508,15 @@ class ControlBot:
         except MarketError:
             rules = None
         return rules.base if rules else pair.removesuffix("USDT")
+
+    @staticmethod
+    def _markup(buttons: list[list[Button]]) -> InlineKeyboardMarkup | None:
+        if not buttons:
+            return None
+        return InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(text=button.text, callback_data=button.data) for button in row]
+            for row in buttons
+        ])
 
     # ----------------------------------------------------------------------
     # Cards: drawing them
@@ -427,7 +564,7 @@ class ControlBot:
     async def _night_look(self, look: _Look) -> _Look:
         """A night card, just assessed: start its countdown, or say why it waits for Approve."""
         card, result = look.card, look.result
-        if result is not None and any(finding.code == "not_tradable" for finding in result.findings):
+        if untradable(result):
             return look   # it can never be placed; the card already says why
         held = hold_reasons(look.record, result, card.edits)
         if held:
@@ -459,64 +596,65 @@ class ControlBot:
         except MarketError as error:
             problem = (f"Bitunix could not be reached, so the plan could not be worked out ({error}). "
                        "Tap a button to try again.")
-        body = card_body(record, result, mode=self.broker.mode, timezone_name=self._timezone,
-                         now=self._now(), base=base, channel=self.channel_name, problem=problem)
+        body = card_body(record, result, mode=self.broker.mode, timezone_name=self._timezone, now=self._now(),
+                         edits=card.edits, channel=self.channel_name, username=self.channel_username,
+                         problem=problem)
         return _Look(replace(card, text=body), record, result, base)
 
-    async def _show(self, look: _Look, reply_to: int | None = None) -> Card:
-        """Send the card, or redraw it in place when it is already in the chat. Saves it either way."""
+    async def _show(self, look: _Look, reply_to: int | None = None, *, new_picture: bool = False) -> Card:
+        """Send the card, or redraw it in place when it is already in the chat. Saves it either way.
+
+        `new_picture` draws the picture again too, for a change that shows on
+        it (the entry, or a channel edit that may change the pair).
+        """
         card = look.card
         buttons = card_buttons(card, look.result, warned=card.id in self._warned)
+        caption = card_message(card, self._timezone, tradable=not untradable(look.result))
+        picture = signal_picture(look.record, look.result, mode=self.broker.mode, timezone_name=self._timezone)
         if card.message_id is None:
-            reply = ReplyParameters(message_id=reply_to, allow_sending_without_reply=True) if reply_to else None
-            sent = await self.say(card_message(card, self._timezone),
-                                  reply_markup=self._markup(buttons), reply_parameters=reply)
-            card = replace(card, chat_id=sent.chat.id, message_id=sent.message_id, sent_at=self._now())
+            sent, photo = await self._send_picture(picture, _card_event(card), caption, buttons, reply_to=reply_to)
+            card = replace(card, chat_id=sent.chat.id, message_id=sent.message_id, sent_at=self._now(), photo=photo)
             await self.store.save_card(card)
             signal = look.record.signal
             log.info("Card %d sent: %s %s (signal %d, %s)", card.id, signal.pair, signal.direction.value,
                      look.record.id, look.record.source)
         else:
             await self.store.save_card(card)   # saved first: the database must be right even if Telegram fails
-            await self._redraw(card, buttons)
+            if new_picture and card.photo:
+                await self._replace_picture(card.chat_id, card.message_id, picture, _card_event(card), caption,
+                                            buttons)
+            else:
+                await self._redraw(card, buttons, caption)
         return card
 
-    async def _redraw(self, card: Card, buttons: list[list[Button]]) -> None:
-        """Replace the card's message in the chat with its current text and buttons."""
-        try:
-            await self.bot.edit_message_text(
-                text=card_message(card, self._timezone), chat_id=card.chat_id,
-                message_id=card.message_id, reply_markup=self._markup(buttons))
-        except AiogramError as error:
-            # The card is already saved, so a redraw that fails is not worth stopping
-            # for: the owner deleted the message, or Telegram is out of reach for a
-            # moment. "message is not modified" only means it already looks like this.
-            if "not modified" not in str(error):
-                log.warning("Could not redraw card %d: %s", card.id, error)
+    async def _redraw(self, card: Card, buttons: list[list[Button]], text: str | None = None) -> None:
+        """Replace the card's message in the chat with its current text and buttons.
 
-    @staticmethod
-    def _markup(buttons: list[list[Button]]) -> InlineKeyboardMarkup | None:
-        if not buttons:
-            return None
-        return InlineKeyboardMarkup(inline_keyboard=[
-            [InlineKeyboardButton(text=button.text, callback_data=button.data) for button in row]
-            for row in buttons
-        ])
+        The card is already saved, so a redraw that fails is not worth stopping for.
+        """
+        await self._edit(card.chat_id, card.message_id, card.photo, text or card_message(card, self._timezone),
+                         buttons)
 
     # ----------------------------------------------------------------------
     # Cards: closing them
     # ----------------------------------------------------------------------
 
-    async def _close(self, card: Card, status: CardStatus, when: datetime, **changes) -> Card:
-        """Mark a card executed, rejected or expired, and take its buttons away."""
+    async def _close(self, card: Card, status: CardStatus, when: datetime, *, redraw: bool = True,
+                     **changes) -> Card:
+        """Mark a card executed, rejected or expired, and take its buttons away.
+
+        An executed card is not redrawn here (`redraw=False`): its message goes
+        on to show the trade, which `_show_trade` draws.
+        """
         card = replace(card, status=status, closed_at=when, auto_at=None, **changes)
         self._timers.cancel(card.id)
         await self.store.save_card(card)
         log.info("Card %d is now %s", card.id, status.value)
         self._warned.pop(card.id, None)
         if isinstance(self._question, _EditQuestion) and self._question.card_id == card.id:
+            await self._retire_prompt(self._question)
             self._question = None
-        if card.message_id is not None:
+        if redraw and card.message_id is not None:
             await self._redraw(card, [])
         return card
 
@@ -561,7 +699,7 @@ class ControlBot:
                 if card.auto_at is not None:   # the owner has not seen the new values: no auto-execution
                     card = self._stopped(card, STOPPED_BY_EDIT)
                 self._warned.pop(card.id, None)   # the plan changed, so an earlier warning no longer covers it
-                card = await self._show(await self._look(card))
+                card = await self._show(await self._look(card), new_picture=True)
                 await self.reply_to_card(card, "The channel edited this post. The card above now shows the new values.")
                 log.info("Card %d redrawn after the post was edited", card.id)
                 count += 1
@@ -604,11 +742,9 @@ class ControlBot:
                 count += 1
         return count
 
-    async def reply_to_card(self, card: Card, text: str) -> None:
+    async def reply_to_card(self, card: Card | None, text: str, buttons: list[list[Button]] | None = None) -> Message:
         """Send the owner a message that hangs under a card."""
-        reply = (ReplyParameters(message_id=card.message_id, allow_sending_without_reply=True)
-                 if card.message_id else None)
-        await self.say(text, reply_parameters=reply)
+        return await self._send(text, buttons, reply_to=card.message_id if card else None)
 
     def _extended(self, card: Card) -> Card:
         """The card with its time to live started again: the owner is working on it."""
@@ -616,15 +752,32 @@ class ControlBot:
         return replace(card, expires_at=self._now() + ttl)
 
     # ----------------------------------------------------------------------
-    # Cards: the buttons
+    # Buttons
     # ----------------------------------------------------------------------
 
     async def _on_button(self, query: CallbackQuery) -> None:
         action, _, rest = (query.data or "").partition(":")
+        if action in _CARD_ACTIONS:
+            await self._card_button(query, action, rest)
+            return
+        handlers = {
+            "keep": self._tap_keep, "refresh": self._tap_refresh, "close": self._tap_close,
+            "closeyes": self._tap_close_yes, "closeno": self._tap_close_no, "share": self._tap_share,
+            "pic": self._tap_picture, "again": self._tap_picture, "delete": self._tap_delete,
+            "stats": self._tap_stats, "go": self._tap_home, "status": self._tap_status,
+        }
+        handler = handlers.get(action)
+        if handler is None:
+            await self._answer(query, "That button no longer works.", alert=True)
+            return
+        await handler(query, action, rest)
+
+    async def _card_button(self, query: CallbackQuery, action: str, rest: str) -> None:
+        """A button on a waiting card: Approve, Reject, an edit, or Why ✱."""
         card_id, _, field = rest.partition(":")
         async with self._lock:
             card = await self._waiting_card(int(card_id)) if card_id.isdigit() else None
-            counting = card is not None and card.auto_at is not None and action in ("approve", "reject", "edit")
+            counting = card is not None and card.auto_at is not None
             if counting:
                 # Any tap stops the countdown for good. The card then behaves like a daytime card.
                 card = self._stopped(card, STOPPED_BY_TAP)
@@ -639,18 +792,62 @@ class ControlBot:
                                            signal_id=card.signal_id, data={"card_id": card.id})
                 await self._answer(query, "Rejected.")
             elif action == "edit" and field in FIELDS:
-                card = self._extended(card)
-                if counting:   # the countdown line must go now, not only when the new value comes
-                    await self._save_and_redraw(card)
-                else:
-                    await self.store.save_card(card)
-                self._question = _EditQuestion(card.id, field)
-                await self._answer(query)
-                pair = (await self.store.get_signal(card.signal_id)).signal.pair
-                await self.say(f"{pair}: {_EDIT_PROMPTS[field]}\n"
-                               "Send <code>reset</code> to undo your own edit, or /cancel to leave it as it is.")
+                await self._ask_edit(query, card, field, counting)
+            elif action == "why":
+                await self._why(query, card, counting)
             else:
+                if counting:
+                    await self._save_and_redraw(card)
                 await self._answer(query)
+
+    async def _ask_edit(self, query: CallbackQuery, card: Card, field: str, counting: bool) -> None:
+        """An edit button: ask for the new value, under the card. The owner's next message is the answer."""
+        card = self._extended(card)
+        if counting:   # the countdown line must go now, not only when the new value comes
+            await self._save_and_redraw(card)
+        else:
+            await self.store.save_card(card)
+        await self._answer(query)
+        if isinstance(self._question, _EditQuestion):
+            await self._retire_prompt(self._question)
+        look = await self._look(card)   # for the value it has now, and the price
+        text, keep = edit_prompt(field, look.record, look.result, card.edits)
+        prompt = await self.reply_to_card(card, text, [[Button(keep, f"keep:{card.id}")]])
+        self._question = _EditQuestion(card.id, field, prompt.message_id)
+
+    async def _retire_prompt(self, question) -> None:
+        """Take the Keep button off an edit question that has been answered or dropped."""
+        if not isinstance(question, _EditQuestion) or question.prompt_id is None:
+            return
+        try:
+            await self.bot.edit_message_reply_markup(chat_id=self._owner, message_id=question.prompt_id,
+                                                     reply_markup=None)
+        except AiogramError:
+            pass   # already gone, or already without its button
+
+    async def _why(self, query: CallbackQuery, card: Card, counting: bool) -> None:
+        """Why ✱: what the limits changed and why, in a pop-up. A long list comes as a reply instead.
+
+        Like any tap on a night card, it stops the countdown; the pop-up then says so.
+        """
+        look = await self._look(card)
+        await self._show(look)   # the card shows the same values as the reasons, and the stopped countdown
+        result = look.result
+        if result is None:
+            reasons = "Bitunix could not be reached, so the reasons could not be worked out. Try again."
+        elif result.plan is None or not result.plan.changes:
+            reasons = "Your limits changed nothing on this card."
+        else:
+            reasons = why_text(result)
+        full = f"{reasons}\n\n{WHY_STOPPED}" if counting else reasons
+        if len(full) <= ALERT_LIMIT:
+            await self._answer(query, full, alert=True)
+            return
+        await self.reply_to_card(look.card, "❔ <b>Why ✱</b>\n" + escape(full))
+        if counting:
+            await self._answer(query, f"{WHY_STOPPED} The reasons are in the reply under the card.", alert=True)
+        else:
+            await self._answer(query, "The reasons are in the reply under the card.")
 
     async def _approve(self, query: CallbackQuery, card: Card) -> None:
         """Approve was tapped: run every check again at this moment, then place the order."""
@@ -686,13 +883,10 @@ class ControlBot:
             await self._show(look)
             await self._answer(query, f"The order was not placed: {error}", alert=True)
             return
-        card = await self._close(look.card, CardStatus.EXECUTED, self._now(),
+        card = await self._close(look.card, CardStatus.EXECUTED, self._now(), redraw=False,
                                  approved_at=tapped, trade_id=trade.id)
         await self._answer(query, "Order placed.")
-        record = look.record
-        stages = [("posted", record.posted_at), ("detected", record.detected_at), ("card sent", card.sent_at),
-                  ("approved", card.approved_at), ("order confirmed", card.closed_at)]
-        await self.say(opened_text(trade, look.base, self._timezone, stages))
+        await self._show_trade(card, look.record, price=result.price, base=look.base)
 
     def _is_second_tap(self, card_id: int, result: Assessment, now: datetime) -> bool:
         """True when the owner has already been shown every warning this plan carries, a moment ago."""
@@ -734,7 +928,6 @@ class ControlBot:
 
     async def _auto_execute(self, card: Card) -> int:
         """Place a night card nobody touched, if every guard passes. Returns 1 if it was placed, else 0."""
-        fired = self._now()
         card = replace(card, auto_at=None)
         reason, loss_limit = "", False
         if not self.store.settings["AUTO_ENABLED"]:
@@ -771,16 +964,13 @@ class ControlBot:
                 await self._switch_off_for_loss()
             return 0
 
-        card = await self._close(look.card, CardStatus.EXECUTED, self._now(),
+        card = await self._close(look.card, CardStatus.EXECUTED, self._now(), redraw=False,
                                  trade_id=trade.id, auto_executed=True)
         await self.store.log_event("auto_executed", f"Auto-executed {trade.pair} {trade.direction.value}",
                                    signal_id=card.signal_id, data={"card_id": card.id, "trade_id": trade.id})
-        record = look.record
-        stages = [("posted", record.posted_at), ("detected", record.detected_at), ("card sent", card.sent_at),
-                  ("auto timer ran out", fired), ("order confirmed", card.closed_at)]
-        await self.say("🌙 <b>Night auto mode placed this trade.</b> Nobody tapped the card within "
-                       f"{self.store.settings['AUTO_TIMEOUT_SEC']} s.\n\n"
-                       + opened_text(trade, look.base, self._timezone, stages))
+        await self._show_trade(card, look.record, price=look.result.price, base=look.base)
+        await self.reply_to_card(card, "🌙 <b>Night auto mode placed this trade.</b> Nobody tapped the card within "
+                                       f"{self.store.settings['AUTO_TIMEOUT_SEC']} s. The card above shows it.")
         return 1
 
     async def _switch_off_for_loss(self) -> None:
@@ -804,11 +994,16 @@ class ControlBot:
             lines.append(f"{stopped} card(s) stopped counting down.")
         await self.say("\n".join(lines))
 
+    # ----------------------------------------------------------------------
+    # Editing a card: the owner's answer
+    # ----------------------------------------------------------------------
+
     async def _take_edit(self, question: _EditQuestion, text: str) -> None:
         """The owner's answer to an edit button: check it, save it, redraw the card."""
         card = await self._waiting_card(question.card_id)
         if card is None:
             self._question = None
+            await self._retire_prompt(question)
             await self.say("That card is closed, so nothing was changed.")
             return
         try:
@@ -818,6 +1013,7 @@ class ControlBot:
             return
 
         self._question = None
+        await self._retire_prompt(question)
         look = await self._look(replace(self._extended(card), edits=edits))
         unusable = [finding for finding in (look.result.findings if look.result else ())
                     if finding.code == f"{question.field}_edit_unused"]
@@ -826,33 +1022,100 @@ class ControlBot:
             return
         self._warned.pop(card.id, None)   # the plan changed, so an earlier warning no longer covers it
         log.info("Card %d edited: %s = %s", card.id, question.field, text.strip())
-        await self._show(look)
-        await self.say(f"{FIELDS[question.field]} changed. The card above is updated.")
+        card = await self._show(look, new_picture=question.field == "entry")   # the picture says market or limit
+        await self.reply_to_card(card, edit_done(question.field, look.result,
+                                                 reset=text.strip().lower() == "reset"))
+
+    async def _tap_keep(self, query: CallbackQuery, action: str, rest: str) -> None:
+        """↩️ Keep on an edit question: like /cancel, nothing changes. The question goes away."""
+        question = self._question
+        if isinstance(question, _EditQuestion) and str(question.card_id) == rest:
+            self._question = None
+        await self._delete(query.message)
+        await self._answer(query, "Nothing was changed.")
 
     # ----------------------------------------------------------------------
-    # Trade reports (the broker calls this)
+    # The card once it is a trade
     # ----------------------------------------------------------------------
+
+    async def _show_trade(self, card: Card, record: SignalRecord | None = None, *,
+                          price: Decimal | None = None, base: str | None = None) -> Trade | None:
+        """Redraw a card as the trade its order became: open, waiting to fill, closed or cancelled.
+
+        The trade is read afresh, under a lock, so that a Refresh and a close
+        happening at the same moment can never leave the older view on top.
+        Returns the trade as it was drawn.
+        """
+        if card.trade_id is None:
+            return None
+        record = record or await self.store.get_signal(card.signal_id)
+        async with self._trade_lock:
+            trade = await self.store.get_trade(card.trade_id)
+            if trade is None or card.message_id is None:
+                return trade
+            base = base if base is not None else await self._base(trade.pair)
+            caption = trade_caption(
+                record, trade, timezone_name=self._timezone, now=self._now(), channel=self.channel_name,
+                username=self.channel_username, price=price, base=base, stages=self._stages(record, card),
+                auto=card.auto_executed, fee_rate=self.store.settings["PAPER_TAKER_FEE"],
+            )
+            await self._edit(card.chat_id, card.message_id, card.photo, caption, trade_buttons(trade))
+            return trade
+
+    @staticmethod
+    def _stages(record: SignalRecord | None, card: Card) -> list[tuple[str, datetime | None]]:
+        """The time of each stage, from the post to the order, for the fill details."""
+        if record is None:
+            return []
+        stages = [("posted", record.posted_at), ("detected", record.detected_at), ("card sent", card.sent_at)]
+        if card.auto_executed:
+            return stages + [("placed by night auto", card.closed_at)]
+        return stages + [("approved", card.approved_at), ("order confirmed", card.closed_at)]
 
     async def on_trade(self, trade: Trade) -> None:
-        """Tell the owner when an order fills later, a position closes, or an order is cancelled.
+        """The broker says a trade changed: an order filled later, a position closed, or an order was cancelled.
 
-        The placing of an order is not reported from here: `_approve` does
-        that itself, because it knows the time each stage took.
+        The card's message is redrawn to show it. A fill and a cancellation
+        also get a short reply under the card, so the owner is told; a close
+        gets the result picture. The placing of an order is drawn by
+        `_approve` and `_auto_execute` themselves.
         """
         if trade.book is not Book.OWNER:
             return
         if trade.status is TradeStatus.PENDING or (
                 trade.status is TradeStatus.OPEN and trade.opened_at == trade.created_at):
             return
-        if trade.status is TradeStatus.OPEN:
-            text = opened_text(trade, await self._base(trade.pair), self._timezone)
-        elif trade.status is TradeStatus.CLOSED:
-            text = closed_text(trade)
+        try:
+            await self._report(trade)
+        finally:
+            # Checked even when Telegram could not be reached: the loss limit must never be skipped.
+            if trade.status is TradeStatus.CLOSED and trade.pnl is not None and trade.pnl < 0:
+                await self._check_loss_limit()
+
+    async def _report(self, trade: Trade) -> None:
+        card = await self.store.card_for_trade(trade.id)
+        record = await self.store.get_signal(trade.signal_id) if trade.signal_id else None
+        if card is not None and card.message_id is not None:
+            await self._show_trade(card, record, price=trade.fill_price if trade.status is TradeStatus.OPEN else None)
         else:
-            text = cancelled_text(trade)
-        await self.say(text)
-        if trade.status is TradeStatus.CLOSED and trade.pnl is not None and trade.pnl < 0:
-            await self._check_loss_limit()
+            # No card to redraw (it was never delivered): say it in a message of its own.
+            await self.say(trade_caption(record, trade, timezone_name=self._timezone, now=self._now(),
+                                         channel=self.channel_name, username=self.channel_username,
+                                         base=await self._base(trade.pair),
+                                         fee_rate=self.store.settings["PAPER_TAKER_FEE"]))
+        name = f"{pair_name(trade.pair)} {trade.direction.value}"
+        if trade.status is TradeStatus.OPEN:
+            await self.reply_to_card(card, f"✅ <b>Limit order filled</b> at {plain(trade.fill_price)}: {name} is "
+                                           "open. The TP and SL are in place.")
+        elif trade.status is TradeStatus.CANCELLED:
+            ran_out = trade.expires_at is not None and trade.closed_at >= trade.expires_at
+            why = (f"the price did not reach {plain(trade.limit_price)} within LIMIT_TTL_MIN" if ran_out
+                   else "you cancelled it before it filled")
+            await self.reply_to_card(card, f"⚪ The {name} limit order is cancelled: {why}. Nothing was traded.")
+        elif trade.status is TradeStatus.CLOSED:
+            manual = record is not None and record.source == "manual"
+            await self._send_picture(result_picture(trade, self._timezone, manual=manual), result_event(trade),
+                                     result_caption(trade), result_buttons(trade))
 
     async def _check_loss_limit(self) -> None:
         """After a losing trade: switch auto mode off if today's loss has reached DAILY_LOSS_LIMIT_USDT."""
@@ -863,6 +1126,143 @@ class ControlBot:
         if account.loss_today >= settings["DAILY_LOSS_LIMIT_USDT"]:
             async with self._lock:
                 await self._switch_off_for_loss()
+
+    async def _owner_trade(self, rest: str) -> Trade | None:
+        trade = await self.store.get_trade(int(rest)) if rest.isdigit() else None
+        return trade if trade is not None and trade.book is Book.OWNER else None
+
+    async def _tap_refresh(self, query: CallbackQuery, action: str, rest: str) -> None:
+        """🔄 Refresh on an open trade: fetch the price again and redraw."""
+        trade = await self._owner_trade(rest)
+        card = await self.store.card_for_trade(trade.id) if trade else None
+        if trade is None or card is None:
+            await self._answer(query, "That trade is no longer here.", alert=True)
+            return
+        price, note = None, "Updated."
+        if trade.is_active:
+            try:
+                price = await self.market.price(trade.pair)
+            except MarketError:
+                note = "Bitunix could not be reached. Try again in a moment."
+        else:
+            note = "This trade has ended."
+        await self._show_trade(card, price=price)
+        await self._answer(query, note)
+
+    async def _tap_close(self, query: CallbackQuery, action: str, rest: str) -> None:
+        """✋ Close now (or ✋ Cancel order): ask first, under the card."""
+        trade = await self._owner_trade(rest)
+        if trade is None or not trade.is_active:
+            await self._answer(query, "This trade has already ended. Nothing was done.", alert=True)
+            card = await self.store.card_for_trade(trade.id) if trade else None
+            if card is not None:
+                await self._show_trade(card)   # take the stale buttons away
+            return
+        price = None
+        try:
+            price = await self.market.price(trade.pair)
+        except MarketError:
+            pass   # the question says the price is not known; the close itself fetches one
+        await self._answer(query)
+        card = await self.store.card_for_trade(trade.id)
+        await self.reply_to_card(card, close_question(trade, price, self.store.settings["PAPER_TAKER_FEE"]),
+                                 close_buttons(trade))
+
+    async def _tap_close_yes(self, query: CallbackQuery, action: str, rest: str) -> None:
+        """✅ Yes, close it: through the same path as /close. The broker then reports the end of the trade."""
+        trade = await self._owner_trade(rest)
+        on_pair = [active for active in await self.broker.positions() if trade and active.pair == trade.pair]
+        if trade is None or not on_pair or on_pair[0].id != trade.id:
+            await self._answer(query, "This trade has already ended. Nothing was done.", alert=True)
+            await self._delete(query.message)
+            return
+        try:
+            done = await self.broker.close(trade.pair)
+        except BrokerError as error:
+            await self._answer(query, _clip(f"It was not closed: {error}"), alert=True)
+            return
+        await self._delete(query.message)
+        if done is None:
+            await self._answer(query, "This trade has already ended. Nothing was done.", alert=True)
+            return
+        await self._answer(query, "Cancelled." if done.status is TradeStatus.CANCELLED else "Closed.")
+        if done.id != trade.id:   # never expected: the guard above checked it was this trade
+            await self.say(f"⚠️ The {pair_name(done.pair)} trade that was closed is not the one on that card. "
+                           "Check /positions.")
+
+    async def _tap_close_no(self, query: CallbackQuery, action: str, rest: str) -> None:
+        await self._delete(query.message)
+        await self._answer(query, "Nothing was changed.")
+
+    # ----------------------------------------------------------------------
+    # Results and share cards
+    # ----------------------------------------------------------------------
+
+    async def _tap_share(self, query: CallbackQuery, action: str, rest: str) -> None:
+        trade = await self._owner_trade(rest)
+        if trade is None or trade.status is not TradeStatus.CLOSED:
+            await self._answer(query, "Only a closed trade has a share card.", alert=True)
+            return
+        await self._answer(query)
+        await self._send(share_question(trade, self._timezone), share_buttons(trade))
+
+    async def _tap_picture(self, query: CallbackQuery, action: str, rest: str) -> None:
+        """A share card: 💵 % and USDT, 🙈 Only %, or 🎲 Another picture (new art, same message)."""
+        trade_id, _, choice = rest.partition(":")
+        trade = await self._owner_trade(trade_id)
+        if trade is None or trade.status is not TradeStatus.CLOSED or choice not in ("u", "p"):
+            await self._answer(query, "Only a closed trade has a share card.", alert=True)
+            return
+        only_pct = choice == "p"
+        record = await self.store.get_signal(trade.signal_id) if trade.signal_id else None
+        picture = result_picture(trade, self._timezone, manual=record is not None and record.source == "manual",
+                                 only_pct=only_pct)
+        buttons = share_picture_buttons(trade, only_pct)
+        if action == "again" and query.message is not None and getattr(query.message, "photo", None):
+            await self._answer(query)
+            await self._replace_picture(query.message.chat.id, query.message.message_id, picture,
+                                        result_event(trade), SHARE_CAPTION, buttons)
+            return
+        data = await self._render(picture, result_event(trade))
+        if data is None:
+            await self._answer(query, "The picture could not be made. The details are in logs/kestrel.log.",
+                               alert=True)
+            return
+        try:
+            await self.bot.send_photo(self._owner, BufferedInputFile(data, filename="kestrel.jpg"),
+                                      caption=SHARE_CAPTION, reply_markup=self._markup(buttons))
+        except AiogramError as error:
+            log.warning("Could not send a share card: %s", error)
+            await self._answer(query, "Telegram did not take the picture. Try again.", alert=True)
+            return
+        await self._answer(query)
+        if action == "pic":
+            await self._delete(query.message)   # the question is answered
+
+    async def _tap_delete(self, query: CallbackQuery, action: str, rest: str) -> None:
+        await self._delete(query.message)
+        await self._answer(query)
+
+    async def _tap_stats(self, query: CallbackQuery, action: str, rest: str) -> None:
+        await self._answer(query)
+        await self._send_stats()
+
+    async def _cmd_card(self, message: Message, command: CommandObject) -> None:
+        """/card PAIR: a share card of the latest closed trade on that pair. /card alone: the latest of all."""
+        wanted = (command.args or "").strip()
+        pair = normalize_pair(wanted) if wanted else None
+        if wanted and pair is None:
+            await self.say("Say which pair, for example <code>/card JCT</code>.")
+            return
+        trades = await self.store.closed_trades(Book.OWNER, mode=self.broker.mode)
+        if pair:
+            trades = [trade for trade in trades if trade.pair == pair]
+        if not trades:
+            where = f" on {pair}" if pair else ""
+            await self.say(f"There is no closed trade{where} yet. A share card needs a trade that has ended.")
+            return
+        trade = trades[-1]   # oldest first, so the last one closed most recently
+        await self._send(share_question(trade, self._timezone), share_buttons(trade))
 
     # ----------------------------------------------------------------------
     # Manual trades
@@ -954,58 +1354,81 @@ class ControlBot:
         if self._question is None:
             await self.say("There is nothing to cancel.")
         else:
+            await self._retire_prompt(self._question)
             self._question = None
             await self.say("Cancelled. Nothing was changed.")
 
     # ----------------------------------------------------------------------
-    # Commands
+    # /start, /status and the home buttons
     # ----------------------------------------------------------------------
 
-    async def _cmd_start(self, message: Message) -> None:
-        mode = self.broker.mode.upper()
-        real = "No real orders are placed." if self.broker.mode == "paper" else "Orders are REAL."
-        await self.say("\n".join([
-            f"<b>Kestrel is running in {mode} mode.</b> {real}",
-            "",
-            "I send a card for every signal. Nothing is traded until you tap Approve on it, "
-            "except by night auto mode when you have switched it on (/auto).",
-            "",
-            "<b>Make a card yourself</b>",
-            f"/trade {TRADE_EXAMPLE}",
-            "A photo with that text as its caption works too.",
-            "",
-            "<b>Look</b>",
-            "/status  /positions  /stats  /export  /settings",
-            "",
-            "<b>Change</b>",
-            "/set KEY value: change a setting",
-            "/close PAIR: close a position at the market price",
-            "/pause and /resume: the kill switch",
-            "/auto on, /auto off: night auto mode",
-            "/paper, /live confirm: the trading mode",
-        ]))
-
-    async def _cmd_status(self, message: Message) -> None:
+    async def _desk(self) -> Desk:
+        """The account at a glance, for /status and /start."""
         settings = self.store.settings
         mode = self.broker.mode
+        summary = summarise(await self.store.closed_trades(Book.OWNER, mode=mode))
         positions = await self.broker.positions()
-        pairs = ", ".join(trade.pair for trade in positions)
-        today = await self.store.realised_pnl(
-            Book.OWNER, mode=mode, since=day_start(self._now(), self._timezone))
-        auto = await self._auto_state()
-        await self.say("\n".join([
-            f"<b>Mode: {mode.upper()}</b>" + (" (no real orders)" if mode == "paper" else ""),
-            ("Trading: <b>PAUSED</b>. Nothing executes until /resume."
-             if await self.store.is_paused() else "Trading: on"),
-            f"Auto mode: {auto}",
-            "Channel: " + (escape(f"{self.channel_name or 'the signal channel'}, {self.channel_status}")
-                           if self.channel_status else "not watched (the listener is off)"),
-            f"Open positions and orders: {len(positions)} of {settings['MAX_OPEN_POSITIONS']}"
-            + (f" ({pairs})" if pairs else ""),
-            f"Cards waiting: {len(await self.store.waiting_cards())}",
-            f"Free balance: {usdt(await self.broker.balance())}",
-            f"Result today: {signed(today)}",
-        ]))
+        today = await self.store.realised_pnl(Book.OWNER, mode=mode, since=day_start(self._now(), self._timezone))
+        channel = (f"{self.channel_name or 'the signal channel'}, {self.channel_status}"
+                   if self.channel_status else "")
+        return Desk(
+            mode=mode, paused=await self.store.is_paused(), start_balance=settings["PAPER_BALANCE_USDT"],
+            realised=summary.total, free=await self.broker.balance(), today=today, closed=summary.closed,
+            won=summary.wins, lost=summary.losses, open=len(positions), max_open=settings["MAX_OPEN_POSITIONS"],
+            open_pairs=tuple(trade.pair for trade in positions), waiting=len(await self.store.waiting_cards()),
+            auto=settings["AUTO_ENABLED"], auto_state=await self._auto_state(), window=window_hours(settings),
+            channel=channel,
+        )
+
+    async def _cmd_start(self, message: Message) -> None:
+        desk = await self._desk()
+        await self._send_picture(WelcomePicture(), "banner", start_caption(desk), start_buttons(desk.paused))
+
+    async def _cmd_status(self, message: Message) -> None:
+        await self._send_status()
+
+    async def _send_status(self) -> None:
+        desk = await self._desk()
+        await self._send_picture(status_picture(desk, self._timezone, self._now()), "status",
+                                 status_caption(desk), status_buttons())
+
+    async def _tap_status(self, query: CallbackQuery, action: str, rest: str) -> None:
+        """🔄 Refresh on /status: the same message, drawn again with today's numbers."""
+        if rest != "refresh" or query.message is None:
+            await self._answer(query)
+            return
+        desk = await self._desk()
+        await self._answer(query, "Updated.")
+        if getattr(query.message, "photo", None):
+            await self._replace_picture(query.message.chat.id, query.message.message_id,
+                                        status_picture(desk, self._timezone, self._now()), "status",
+                                        status_caption(desk), status_buttons())
+        else:
+            await self._edit(query.message.chat.id, query.message.message_id, False, status_caption(desk),
+                             status_buttons())
+
+    async def _tap_home(self, query: CallbackQuery, action: str, rest: str) -> None:
+        """The buttons under /start. Each does what its command does."""
+        if rest in ("pause", "resume"):
+            await self._set_paused(rest == "pause")
+            await self._answer(query, "Paused." if rest == "pause" else "Resumed.")
+            if query.message is not None:   # the home screen's desk and its Pause/Resume button follow
+                desk = await self._desk()
+                await self._edit(query.message.chat.id, query.message.message_id,
+                                 bool(getattr(query.message, "photo", None)), start_caption(desk),
+                                 start_buttons(desk.paused))
+            return
+        await self._answer(query)
+        if rest == "status":
+            await self._send_status()
+        elif rest == "positions":
+            await self._send_positions()
+        elif rest == "stats":
+            await self._send_stats()
+        elif rest == "settings":
+            await self._send_settings()
+        elif rest == "auto":
+            await self._send_auto_state()
 
     async def _auto_state(self) -> str:
         """One line for /status: is auto mode on, is it night now, and how much of tonight's room is used."""
@@ -1019,9 +1442,16 @@ class ControlBot:
         return (f"on, window {window_text(settings)}, {inside}. Auto trades tonight: {tonight} of "
                 f"{settings['MAX_AUTO_TRADES_PER_NIGHT']}. Cards counting down: {counting}")
 
+    # ----------------------------------------------------------------------
+    # Commands
+    # ----------------------------------------------------------------------
+
     async def _cmd_settings(self, message: Message) -> None:
+        await self._send_settings()
+
+    async def _send_settings(self) -> None:
         changed = self.store.changed_settings()
-        lines = ["<b>Settings</b> (* = changed from the placeholder)"]
+        lines = ["⚙️ <b>Settings</b> (* = changed from the placeholder)"]
         for key, value in self.store.settings.items():
             lines.append(f"<code>{key}</code> = {escape(setting_text(value))}" + (" *" if key in changed else ""))
         lines += [f"⚠️ {escape(problem)}" for problem in check_settings(self.store.settings)]
@@ -1062,8 +1492,7 @@ class ControlBot:
     async def _cmd_auto(self, message: Message, command: CommandObject) -> None:
         choice = (command.args or "").strip().lower()
         if choice not in ("on", "off"):
-            state = "on" if self.store.settings["AUTO_ENABLED"] else "off"
-            await self.say(f"Auto mode is {state}. Send /auto on or /auto off.")
+            await self._send_auto_state()
             return
         await self.store.set_setting("AUTO_ENABLED", choice)
         await self.store.log_event("setting_changed", f"AUTO_ENABLED set to {choice}")
@@ -1073,22 +1502,31 @@ class ControlBot:
             await self.say("Auto mode is switched off. Every card waits for Approve."
                            + (f" {stopped} card(s) stopped counting down." if stopped else ""))
             return
-        await self.say(await self._auto_on_text())
+        await self._send_picture(night_picture(self.store.settings, self.broker.mode, self._now()), "night",
+                                 await self._auto_on_text())
+
+    async def _send_auto_state(self) -> None:
+        """Whether auto mode is on. Switching it is always a typed command, never a single tap."""
+        state = "on" if self.store.settings["AUTO_ENABLED"] else "off"
+        await self.say(f"Auto mode is {state}. Send /auto on or /auto off.")
 
     async def _auto_on_text(self) -> str:
         """What /auto on answers: the settings auto mode will use, so the owner can check them."""
         settings = self.store.settings
         now = self._now()
+        inside = "inside it now" if in_window(now, settings) else "outside it now"
         lines = [
             "🌙 <b>Auto mode is switched on.</b>",
-            f"Window: {window_text(settings)}. " + ("It is inside the window now." if in_window(now, settings)
-                                                     else "It is outside the window now."),
-            f"A channel card that arrives in the window is placed after {settings['AUTO_TIMEOUT_SEC']} s "
-            f"if you do not tap it, with {plain(settings['NIGHT_AMOUNT_USDT'])} USDT (NIGHT_AMOUNT_USDT), "
-            "and only if every guard passes. Any tap stops the countdown.",
-            f"At most {settings['MAX_AUTO_TRADES_PER_NIGHT']} auto trades per night (MAX_AUTO_TRADES_PER_NIGHT). "
-            "Auto mode switches itself off when today's loss reaches "
-            f"{plain(settings['DAILY_LOSS_LIMIT_USDT'])} USDT (DAILY_LOSS_LIMIT_USDT).",
+            *tree([
+                ("Window", f"{window_text(settings)}, {inside}"),
+                ("Wait", f"{settings['AUTO_TIMEOUT_SEC']} s without a tap, then it places the trade"),
+                ("Amount", f"{plain(settings['NIGHT_AMOUNT_USDT'])} USDT (NIGHT_AMOUNT_USDT)"),
+                ("Per night", f"at most {settings['MAX_AUTO_TRADES_PER_NIGHT']} trades (MAX_AUTO_TRADES_PER_NIGHT)"),
+                ("Stops", f"when today's loss reaches {plain(settings['DAILY_LOSS_LIMIT_USDT'])} USDT "
+                          "(DAILY_LOSS_LIMIT_USDT)"),
+            ]),
+            "Only a channel card that arrives in the window counts down, and only if every guard passes. "
+            "Any tap stops the countdown.",
             "Never auto-executed: manual cards, LATE cards, an inferred pair or direction, a signal whose own SL "
             'was on the wrong side of the entry, and a "sell" with no TP and no SL.',
         ]
@@ -1101,23 +1539,33 @@ class ControlBot:
         return "\n".join(lines)
 
     async def _cmd_pause(self, message: Message) -> None:
-        await self.store.set_paused(True)
-        await self.store.log_event("paused", "Trading paused by the owner")
-        await self.say("<b>Paused.</b> Nothing will execute until /resume. "
-                       "Open positions keep their TP and SL, and /close still works.")
+        await self._set_paused(True)
 
     async def _cmd_resume(self, message: Message) -> None:
-        await self.store.set_paused(False)
-        await self.store.log_event("resumed", "Trading resumed by the owner")
-        await self.say("Resumed. Approved cards execute again.")
+        await self._set_paused(False)
+
+    async def _set_paused(self, paused: bool) -> None:
+        """The kill switch, from /pause and /resume or from the buttons on /start."""
+        await self.store.set_paused(paused)
+        if paused:
+            await self.store.log_event("paused", "Trading paused by the owner")
+            await self.say("<b>Paused.</b> Nothing will execute until /resume. "
+                           "Open positions keep their TP and SL, and /close still works.")
+        else:
+            await self.store.log_event("resumed", "Trading resumed by the owner")
+            await self.say("Resumed. Approved cards execute again.")
 
     async def _cmd_positions(self, message: Message) -> None:
+        await self._send_positions()
+
+    async def _send_positions(self) -> None:
         trades = await self.broker.positions()
         try:
             prices = await self.market.prices(trade.pair for trade in trades)
         except MarketError:
             prices = {}
-        await self.say(positions_text(trades, prices, self._now(), self._timezone))
+        await self.say(positions_text(trades, prices, self._now(), self._timezone,
+                                      self.store.settings["PAPER_TAKER_FEE"]))
 
     async def _cmd_close(self, message: Message, command: CommandObject) -> None:
         pair = normalize_pair(command.args or "")
@@ -1134,6 +1582,9 @@ class ControlBot:
         # When something was closed, the broker has already called `on_trade`, which reported it.
 
     async def _cmd_stats(self, message: Message) -> None:
+        await self._send_stats()
+
+    async def _send_stats(self) -> None:
         mode = self.broker.mode
         # The baseline book is always traded on paper, whatever the mode.
         await self.say(stats_text(

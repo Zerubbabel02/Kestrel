@@ -199,6 +199,8 @@ class Listener:
         self._entity = entity
         self.channel_id = utils.get_peer_id(entity)
         self._control.channel_name = entity.title
+        # For the link to each post on a card. A private channel has no username; its link uses the ID.
+        self._control.channel_username = getattr(entity, "username", None) or ""
         self._client.add_event_handler(self._on_new, events.NewMessage(chats=entity))
         self._client.add_event_handler(self._on_edit, events.MessageEdited(chats=entity))
         log.info("Listening to %s (%d)", entity.title, self.channel_id)

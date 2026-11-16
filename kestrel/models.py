@@ -346,6 +346,7 @@ class Card:
     auto_at: datetime | None = None
     auto_note: str = ""
     auto_executed: bool = False          # placed by auto mode, not by a tap on Approve
+    photo: bool = False                  # the message is a photo with a caption; False: a plain text message
 
 
 def plain(value: Decimal) -> str:

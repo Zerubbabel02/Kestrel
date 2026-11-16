@@ -37,6 +37,7 @@ from test_bot import START, chat, move
 
 CHANNEL_ID = -1001234567890
 ETH_POST = "Eth/usdt\nLong position\nEntry cmp\nTp 2100\nSl 1900\nLeverage 5x"
+LINK = '<a href="https://t.me/c/1234567890/{}">WILSON SPACE</a>'   # a private channel's post
 
 
 def real(name: str) -> str:
@@ -87,7 +88,8 @@ async def trades(env, book):
 
 def messages(env) -> list[str]:
     """Every message the bot sent that is not a card."""
-    return [text for text in env.telegram.texts if "\nPair: " not in text]
+    cards = set(env.phone.cards)
+    return [env.telegram.messages[number]["text"] for number in env.telegram.sent if number not in cards]
 
 
 # --------------------------------------------------------------------------
@@ -101,7 +103,8 @@ async def test_a_signal_gets_a_card_a_record_and_a_baseline_trade(tmp_path, bitu
         assert await env.pipeline.new_post(post(ETH_POST, 101)) == SIGNAL
 
         lines = env.phone.lines()
-        assert lines[:3] == ["<b>PAPER</b>", "<b>ETHUSDT LONG</b>", "WILSON SPACE · posted 14 Nov 13:00"]
+        assert lines[:2] == ["🟢 <b>ETH/USDT · LONG · 5x</b>",
+                             f"<code>PAPER</code> · from {LINK.format(101)} · 13:00"]
         assert env.phone.buttons()[-1] == ["✅ Approve", "❌ Reject"]
         record = await env.store.get_signal(1)
         assert (record.source, record.channel_id, record.message_id) == ("channel", CHANNEL_ID, 101)
@@ -119,7 +122,7 @@ async def test_the_pair_comes_from_the_signal_not_from_an_earlier_line(tmp_path,
     async with channel(tmp_path, bitunix) as env:
         await started(env)
         await env.pipeline.new_post(post(real("signal_ake.txt"), 101))
-        assert "<b>AKEUSDT LONG</b>" in env.phone.lines()          # not HOMEUSDT ("still holding home/usdt")
+        assert env.phone.lines()[0].startswith("🟢 <b>AKE/USDT · LONG")   # not HOME ("still holding home/usdt")
 
 
 async def test_a_post_found_more_than_a_minute_late_is_marked_late(tmp_path, bitunix):
@@ -130,9 +133,9 @@ async def test_a_post_found_more_than_a_minute_late_is_marked_late(tmp_path, bit
         await env.pipeline.new_post(post(ETH_POST, 101, posted_at=posted))
 
         lines = env.phone.lines()
-        assert lines[0] == "<b>PAPER · LATE</b>"
-        assert lines[2] == "WILSON SPACE · posted 14 Nov 12:55 · 5 min old when found"
-        assert "Moved: 1.01% in the trade's direction since the post" in lines
+        assert lines[1] == (f"<code>PAPER</code> <code>LATE</code> · from {LINK.format(101)} · 12:55 · "
+                            "5 min old when found")
+        assert "<i>now 2000, up 1.01% since the post</i>" in lines
         record = await env.store.get_signal(1)
         assert record.is_late and record.post_price == D("1980")
         [baseline] = await trades(env, Book.BASELINE)
@@ -143,7 +146,8 @@ async def test_an_inferred_signal_says_so_on_its_card(tmp_path, bitunix):
     async with channel(tmp_path, bitunix) as env:
         await started(env)
         await env.pipeline.new_post(post(real("signal_eth_30x_pair_in_sentence.txt"), 101))
-        assert env.phone.lines()[0] == "<b>PAPER · PAIR INFERRED</b>"
+        assert env.phone.lines()[1].startswith("<code>PAPER</code> <code>PAIR INFERRED</code> · ")
+        assert "ℹ️ <b>Pair inferred</b>: it is the only pair the post names." in env.phone.lines()
         assert (await env.store.get_signal(1)).signal.is_inferred
 
 
@@ -158,7 +162,8 @@ async def test_a_pair_bitunix_does_not_list_still_gets_a_card(tmp_path, bitunix)
 async def test_a_card_that_cannot_be_sent_still_leaves_the_signal_and_the_baseline_trade(tmp_path, bitunix):
     async with channel(tmp_path, bitunix) as env:
         await started(env)
-        env.telegram.failures = [TelegramNetworkError(method=SendMessage(chat_id=1, text="x"), message="down")]
+        down = TelegramNetworkError(method=SendMessage(chat_id=1, text="x"), message="down")
+        env.telegram.failures = [down, down]   # the picture, and then the same card as plain text
         assert await env.pipeline.new_post(post(ETH_POST, 101)) == SIGNAL
         assert (await env.store.get_signal(1)).baseline == BASELINE_OPENED
         assert "card_not_sent" in [event["kind"] for event in await env.store.recent_events(10)]
@@ -198,8 +203,8 @@ async def test_posts_missed_while_the_bot_was_off_are_caught_up_in_order(tmp_pat
             post("", 13, posted_at=two_hours_ago),                                       # a picture
         )
         assert await env.pipeline.catch_up(env.channel, CHANNEL_ID) == [SIGNAL, IGNORED, IGNORED]
-        assert env.phone.lines()[0] == "<b>PAPER · LATE</b>"
-        assert "<b>HOMEUSDT LONG</b>" in env.phone.lines()
+        assert env.phone.lines()[1].startswith("<code>PAPER</code> <code>LATE</code> · ")
+        assert env.phone.lines()[0].startswith("🟢 <b>HOME/USDT · LONG")
         assert await env.store.last_message_id(CHANNEL_ID) == 13
         assert await env.pipeline.catch_up(env.channel, CHANNEL_ID) == []               # nothing new
 
@@ -252,12 +257,12 @@ async def test_an_update_naming_the_pair_of_an_open_trade_is_passed_on(tmp_path,
         assert await env.pipeline.new_post(post(update, 102, posted_at=START + timedelta(hours=1))) == UPDATE
         assert env.telegram.last.splitlines() == [
             "ℹ️ <b>Update from WILSON SPACE</b> · posted 14 Nov 14:00",
-            "<blockquote>9000% 🔥🔥🔥",
+            "<blockquote expandable>9000% 🔥🔥🔥",
             "Tp 0.6",
             "Ake 🔥🥷🔥</blockquote>",
             "It looks like it is about:",
             "• AKEUSDT LONG (baseline book): it names AKE",
-            "Information only. Nothing was changed.",
+            "<i>Information only. Nothing was changed.</i>",
         ]
         assert await env.store.count_signals() == 1 and len(env.phone.cards) == 1
 
@@ -348,8 +353,8 @@ async def test_an_edit_redraws_the_waiting_card_and_keeps_the_owners_edits(tmp_p
         edited = ETH_POST.replace("Tp 2100", "Tp 2150")
         assert await env.pipeline.edited_post(post(edited, 101, edited_at=START + timedelta(minutes=1))) == REFRESHED
         assert env.phone.card == card                                    # the same card, redrawn in place
-        assert "TP: 2150 (signal)" in env.phone.lines(card)
-        assert "Amount: 10 USDT (edited)" in env.phone.lines(card)
+        assert env.phone.row("TP", card) == "2150"
+        assert env.phone.row("Size", card).startswith("<b>10 USDT</b> <i>(yours)</i> ✎")
         assert "Tp 2150" in env.phone.text(card)
         assert env.telegram.last == "The channel edited this post. The card above now shows the new values."
         assert env.telegram.messages[env.telegram.sent[-1]]["reply_to"] == card
@@ -361,7 +366,8 @@ async def test_an_edit_that_changes_the_pair_takes_the_new_pairs_price(tmp_path,
         await started(env)
         await env.pipeline.new_post(post(real("signal_ta.txt"), 101))
         await env.pipeline.edited_post(post(real("signal_ta.txt").replace("TA/Usdt", "Ain/usdt"), 101))
-        assert "<b>AINUSDT LONG</b>" in env.phone.lines()
+        assert env.phone.lines()[0].startswith("🟢 <b>AIN/USDT · LONG")
+        assert env.pictures[-1].picture.pair == "AIN/USDT"           # the picture is drawn again for the new pair
         assert (await env.store.get_signal(1)).post_price == D("0.11244")
         assert (await env.store.get_card(1)).reference == D("0.11244")
 
@@ -425,7 +431,7 @@ async def test_a_post_that_becomes_a_signal_through_an_edit_gets_a_card(tmp_path
         outcome = await env.pipeline.edited_post(
             post(ETH_POST, 101, posted_at=START - timedelta(minutes=10), edited_at=START))
         assert outcome == SIGNAL
-        assert env.phone.lines()[0] == "<b>PAPER</b>"               # readable since the edit: not late
+        assert env.phone.lines()[1].startswith("<code>PAPER</code> · from ")   # readable since the edit: not late
         assert (await env.store.get_signal(1)).posted_at == START
 
 
@@ -445,16 +451,17 @@ async def test_from_a_channel_post_to_the_statistics(tmp_path, bitunix):
         await started(env)
         await env.pipeline.new_post(post(ETH_POST, 101))
         await env.phone.tap("Approve")
-        assert "✅ <b>Approved</b>" in env.phone.lines()[-1]
+        assert env.phone.lines()[2].startswith("📈 <b>Open</b> since 13:00")
         [owner] = await trades(env, Book.OWNER)
         assert owner.status is TradeStatus.OPEN and owner.signal_id == 1
 
         move(env, 2100, hours=2)
         await env.broker.check()                                     # both books reach the TP
-        assert env.telegram.last.startswith("🟢 <b>Paper trade closed at the take profit: ETHUSDT LONG 5x</b>")
+        assert env.phone.lines()[2] == "✅ <b>Closed at take profit</b>"
+        assert env.telegram.last == "🟢 ETH/USDT LONG closed at take profit · <b>+1.17 USDT</b>"
         await env.phone.send("/stats")
         stats = env.telegram.last.splitlines()
         assert "Signals: 1 from the channel, 0 manual" in stats
         assert "<b>Your trades: 1 closed trade</b>" in stats
-        assert "<b>Baseline (every channel signal, default settings): 1 closed trade</b>" in stats
-        assert stats.count("Total: +1.17 USDT after fees") == 2
+        assert "<b>Baseline: 1 closed trade</b>" in stats
+        assert stats.count("<code>├ Total       </code>+1.17 USDT after fees") == 2

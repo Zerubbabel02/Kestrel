@@ -32,12 +32,12 @@ Six months come to about $64, which leaves about $35 of the $100 spare. The real
 When the credit is gone, the account closes, even before 15 May. Avoid these:
 
 - **A bigger instance type.** The Free plan also allows t3.small, t4g.small, c7i-flex.large and m7i-flex.large. They cost two to ten times as much. A c7i-flex.large alone would use the whole $100 in about six weeks. Kestrel needs only a t4g.micro.
-- **"Unlimited" CPU credits.** t4g and t3 instances start in **Unlimited** mode. In that mode, when the instance works hard for a long time, AWS charges extra for the extra CPU. Step 3 switches the instance to **Standard**, which slows it down instead of charging. Kestrel is far below the limit either way.
+- **"Unlimited" CPU credits.** t4g and t3 instances start in **Unlimited** mode. In that mode, when the instance works hard for a long time, AWS charges extra for the extra CPU. Step 3 switches the instance to **Standard**, which slows it down instead of charging. Kestrel is far below the limit either way. Drawing the pictures on the bot's messages (since the UI redesign) takes a few hundred milliseconds of CPU each, which changes nothing here.
 - **A second instance**, a test instance, or one left running in another region. Every instance costs the same again. The region menu (top right) shows only one region at a time. **EC2 → Global View** lists all of them.
 - **Elastic IP addresses.** A spare Elastic IP that is attached to nothing costs $3.65 a month. Kestrel does not need one.
 - **More disk, snapshots and saved images (AMIs).** Each one is charged every month, until it is deleted. A disk you detach from the instance keeps costing until it is deleted too.
 - **Extras the console offers**: a NAT gateway (about $35 a month on its own), a load balancer, an RDS database, detailed monitoring. Kestrel needs none of them. Say no to anything the console offers beyond the steps below.
-- **Large downloads from the server.** The first 100 GB a month leaving AWS are free, and Kestrel uses a tiny part of that. Copying big files out every day would not be free.
+- **Large downloads from the server.** The first 100 GB a month leaving AWS are free, and Kestrel uses a tiny part of that: each picture it sends to Telegram is about 200 KB, so even a busy day of cards is a few MB. Copying big files out every day would not be free.
 
 Stopping the instance saves the instance's and the address's share, but not the disk's. **Terminate** deletes the instance and its disk for good, along with the database on it. Only terminate after the database is safely copied off.
 

@@ -1,6 +1,7 @@
 """Shared test setup."""
 
 import asyncio
+import html
 import inspect
 import json
 import re
@@ -12,7 +13,18 @@ import httpx
 import pytest
 from aiogram.client.session.base import BaseSession
 from aiogram.exceptions import TelegramBadRequest
-from aiogram.methods import AnswerCallbackQuery, EditMessageText, GetMe, SendDocument, SendMessage
+from aiogram.methods import (
+    AnswerCallbackQuery,
+    DeleteMessage,
+    EditMessageCaption,
+    EditMessageMedia,
+    EditMessageReplyMarkup,
+    EditMessageText,
+    GetMe,
+    SendDocument,
+    SendMessage,
+    SendPhoto,
+)
 from aiogram.types import Chat, Message, User
 
 from kestrel import market as market_module
@@ -175,22 +187,30 @@ def bitunix():
     return FakeBitunix()
 
 
-_TELEGRAM_TAGS = {"b", "i", "u", "s", "code", "pre", "blockquote"}
-_TAG = re.compile(r"<(/?)([a-z-]+)>")
+_TELEGRAM_TAGS = {"b", "i", "u", "s", "code", "pre", "blockquote", "a"}
+_TAG = re.compile(r'<(/?)([a-z-]+)((?: [a-z-]+(?:="[^"<>]*")?)*)>')
 _ENTITY = re.compile(r"&(?:lt|gt|amp|quot|#\d+|#x[0-9a-fA-F]+);")
+_ANY_TAG = re.compile(r"<[^>]+>")
 
 
 def check_telegram_html(text: str) -> None:
     """Fail the way Telegram would on text it cannot parse ("can't parse entities").
 
     Telegram's HTML is strict: only a few tags, each one closed in order, and
-    every other "<" or "&" written as an entity. The real Telegram refuses a
-    message that breaks this, so the fake one must not let it through.
+    every other "<" or "&" written as an entity. A link needs its href, and a
+    quote may be "expandable"; no other tag takes anything. The real Telegram
+    refuses a message that breaks this, so the fake one must not let it through.
     """
     open_tags = []
-    for closing, name in _TAG.findall(text):
+    for closing, name, attributes in _TAG.findall(text):
         assert name in _TELEGRAM_TAGS, f"Telegram does not know <{name}>: {text!r}"
         if not closing:
+            if name == "a":
+                assert attributes.startswith(' href="'), f"a link without its href: {text!r}"
+            elif name == "blockquote":
+                assert attributes in ("", " expandable"), f"<blockquote{attributes}>: {text!r}"
+            else:
+                assert attributes == "", f"<{name}{attributes}> takes nothing: {text!r}"
             open_tags.append(name)
         else:
             assert open_tags and open_tags.pop() == name, f"</{name}> closes nothing: {text!r}"
@@ -199,21 +219,30 @@ def check_telegram_html(text: str) -> None:
     assert "<" not in rest and "&" not in rest, f"a bare < or & in: {text!r}"
 
 
+def shown_length(text: str) -> int:
+    """How long Telegram counts a text: without its tags, entities read, in UTF-16 units."""
+    return len(html.unescape(_ANY_TAG.sub("", text)).encode("utf-16-le")) // 2
+
+
 class FakeTelegram(BaseSession):
     """Stands in for Telegram, so no test needs a bot token or the network.
 
     The control bot is given this instead of a real connection. It records
     every call the bot makes and keeps each message as the owner would see it
-    now: its latest text and the buttons under it. Like Telegram, it refuses
-    text that is not valid Telegram HTML and button data longer than 64 bytes.
+    now: its latest text (or caption), its buttons, and its picture if it is a
+    photo. Like Telegram, it refuses text that is not valid Telegram HTML, a
+    caption over 1024 characters, a text over 4096, and button data longer
+    than 64 bytes. With `refuse_photos` set it refuses every photo, the way a
+    failed upload would.
     """
 
     def __init__(self) -> None:
         super().__init__()
         self.calls: list = []                 # every Telegram method the bot called, in order
-        self.messages: dict[int, dict] = {}   # message ID -> {"text", "buttons", "reply_to"}
-        self.sent: list[int] = []             # IDs of the messages the bot sent, oldest first
+        self.messages: dict[int, dict] = {}   # message ID -> {"text", "buttons", "reply_to", "photo"}
+        self.sent: list[int] = []             # IDs of the messages the bot sent and has not deleted, oldest first
         self.failures: list[Exception] = []   # each call raises the next one, until the list is empty
+        self.refuse_photos = False
         self._next_id = 1000
 
     async def make_request(self, bot, method, timeout=None):
@@ -222,32 +251,64 @@ class FakeTelegram(BaseSession):
             raise self.failures.pop(0)
         if isinstance(method, GetMe):
             return User(id=bot.id, is_bot=True, first_name="Kestrel", username="kestrel_test_bot")
-        if isinstance(method, (SendMessage, SendDocument, EditMessageText)):
-            text = getattr(method, "text", None) or getattr(method, "caption", None) or ""
+        if isinstance(method, (SendPhoto, EditMessageMedia)) and self.refuse_photos:
+            raise TelegramBadRequest(method=method, message="Bad Request: IMAGE_PROCESS_FAILED")
+        text, limit = self._text(method)
+        if text is not None:
             check_telegram_html(text)
-            assert len(text) <= (1024 if isinstance(method, SendDocument) else 4096), "too long for Telegram"
-            for row in self._buttons(method.reply_markup):
-                assert all(len(data.encode()) <= 64 for _, data in row), "button data over 64 bytes"
+            assert shown_length(text) <= limit, f"too long for Telegram ({shown_length(text)} > {limit})"
+        markup = getattr(method, "reply_markup", None)
+        for row in self._buttons(markup):
+            assert all(len(data.encode()) <= 64 for _, data in row), "button data over 64 bytes"
         if isinstance(method, AnswerCallbackQuery):
             assert len(method.text or "") <= 200, "a pop-up may be 200 characters at most"
-        if isinstance(method, (SendMessage, SendDocument)):
+        if isinstance(method, (SendMessage, SendDocument, SendPhoto)):
             self._next_id += 1
             reply = method.reply_parameters
             self.messages[self._next_id] = {
-                "text": getattr(method, "text", None) or method.caption or "",
-                "buttons": self._buttons(method.reply_markup),
+                "text": text or "",
+                "buttons": self._buttons(markup),
                 "reply_to": reply.message_id if reply else None,
+                "photo": method.photo.data if isinstance(method, SendPhoto) else None,
             }
             self.sent.append(self._next_id)
             return self._message(self._next_id, method.chat_id)
-        if isinstance(method, EditMessageText):
-            shown = self.messages[method.message_id]
-            changed = {"text": method.text, "buttons": self._buttons(method.reply_markup)}
-            if all(shown[key] == value for key, value in changed.items()):
+        if isinstance(method, (EditMessageText, EditMessageCaption, EditMessageMedia, EditMessageReplyMarkup)):
+            shown = self._shown(method)
+            changed = {"buttons": self._buttons(markup)}
+            if not isinstance(method, EditMessageReplyMarkup):
+                changed["text"] = text
+            if isinstance(method, EditMessageMedia):
+                changed["photo"] = method.media.media.data
+            elif isinstance(method, (EditMessageText, EditMessageCaption)):
+                kind = "text" if isinstance(method, EditMessageText) else "caption"
+                assert (shown["photo"] is None) == (kind == "text"), f"edited the {kind} of the wrong kind of message"
+            if all(shown.get(key) == value for key, value in changed.items()):
                 raise TelegramBadRequest(method=method, message="Bad Request: message is not modified")
             shown.update(changed)
             return self._message(method.message_id, method.chat_id)
+        if isinstance(method, DeleteMessage):
+            self._shown(method)
+            del self.messages[method.message_id]
+            self.sent.remove(method.message_id)
+            return True
         return True
+
+    @staticmethod
+    def _text(method) -> tuple[str | None, int]:
+        """The text a method sends or sets, and Telegram's limit for it."""
+        if isinstance(method, (SendMessage, EditMessageText)):
+            return method.text, 4096
+        if isinstance(method, (SendPhoto, SendDocument, EditMessageCaption)):
+            return method.caption or "", 1024
+        if isinstance(method, EditMessageMedia):
+            return method.media.caption or "", 1024
+        return None, 0
+
+    def _shown(self, method) -> dict:
+        if method.message_id not in self.messages:
+            raise TelegramBadRequest(method=method, message="Bad Request: message to edit not found")
+        return self.messages[method.message_id]
 
     async def stream_content(self, *args, **kwargs):
         yield b""

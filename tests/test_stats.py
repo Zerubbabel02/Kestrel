@@ -104,28 +104,29 @@ def test_the_two_books_are_shown_apart_and_each_leads_with_its_closed_trades():
         owner_open=2, baseline_open=4,
     )
     assert lines == [
-        "<b>Statistics (PAPER)</b>",
+        "📈 <b>Statistics</b> · <code>PAPER</code>",
         "Signals: 9 from the channel, 2 manual",
         "",
         "<b>Your trades: 3 closed trades</b>",
-        "1 won, 1 lost, 1 broke even (win rate 33%)",
-        "Average win: +2 USDT",
-        "Average loss: -1 USDT",
-        "Total: +1 USDT after fees",
-        "Expectancy: +0.33 USDT per trade",
-        "Ended: 1 SL, 1 timed out, 1 TP",
-        "Still open: 2",
+        "<code>├ Record      </code>1 won, 1 lost, 1 broke even (win rate 33%)",
+        "<code>├ Avg win     </code>+2.00 USDT",
+        "<code>├ Avg loss    </code>−1.00 USDT",
+        "<code>├ Total       </code>+1.00 USDT after fees",
+        "<code>├ Expectancy  </code>+0.33 USDT per trade",
+        "<code>├ Ended       </code>1 SL, 1 timed out, 1 TP",
+        "<code>└ Still open  </code>2",
         "",
-        "<b>Baseline (every channel signal, default settings): 1 closed trade</b>",
-        "0 won, 1 lost (win rate 0%)",
-        "Average win: none yet",
-        "Average loss: -1.23 USDT",
-        "Total: -1.23 USDT after fees",
-        "Expectancy: -1.23 USDT per trade",
-        "Ended: 1 SL",
-        "Still open: 4",
+        "<b>Baseline: 1 closed trade</b>",
+        "<i>Every channel signal, traded with the default settings.</i>",
+        "<code>├ Record      </code>0 won, 1 lost (win rate 0%)",
+        "<code>├ Avg win     </code>none yet",
+        "<code>├ Avg loss    </code>−1.23 USDT",
+        "<code>├ Total       </code>−1.23 USDT after fees",
+        "<code>├ Expectancy  </code>−1.23 USDT per trade",
+        "<code>├ Ended       </code>1 SL",
+        "<code>└ Still open  </code>4",
         "",
-        f"Fewer than {SMALL_SAMPLE} closed trades is a small sample. These numbers say little yet.",
+        f"⚠️ Fewer than {SMALL_SAMPLE} closed trades is a small sample. These numbers say little yet.",
     ]
 
 
@@ -134,7 +135,7 @@ def test_the_small_sample_note_goes_once_there_are_enough_closed_trades():
     assert "small sample" in text_for(owner=enough[:-1])[-1]
     assert "small sample" not in "\n".join(text_for(owner=enough))
     assert "small sample" not in "\n".join(text_for(baseline=enough))     # either book will do
-    assert text_for(owner=enough, mode="live")[0] == "<b>Statistics (LIVE)</b>"
+    assert text_for(owner=enough, mode="live")[0] == "📈 <b>Statistics</b> · <code>LIVE</code>"
 
 
 # --------------------------------------------------------------------------

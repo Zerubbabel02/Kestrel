@@ -16,6 +16,7 @@ from decimal import Decimal as D
 
 from kestrel import auto as auto_module
 from kestrel.auto import Timers, hold_reasons, in_window, window_opened
+from kestrel.bot import WHY_STOPPED
 from kestrel.config import default_settings
 from kestrel.models import Book, CardStatus, Direction, Signal, SignalRecord, TradeStatus
 from kestrel.parser import parse_post
@@ -154,7 +155,8 @@ async def test_a_night_card_counts_down_and_then_executes_with_the_night_amount(
         await signal_post(env)
         lines = env.phone.lines()
         assert lines[-1] == COUNTDOWN
-        assert "Amount: 8 USDT (default)" in lines            # NIGHT_AMOUNT_USDT, not DEFAULT_AMOUNT_USDT
+        assert env.phone.row("Size").startswith("8 USDT · ")   # NIGHT_AMOUNT_USDT, not DEFAULT_AMOUNT_USDT
+        assert env.pictures[0].art == "night"                  # the night watch picture
         assert 1 in env.control._timers                        # the timer that wakes the bot at 01:31
 
         assert await run_out(env, seconds=59) == 0             # not yet
@@ -166,12 +168,13 @@ async def test_a_night_card_counts_down_and_then_executes_with_the_night_amount(
         done = await card(env)
         assert (done.status, done.auto_executed, done.trade_id, done.approved_at) == (
             CardStatus.EXECUTED, True, trade.id, None)
-        assert env.phone.lines()[-1] == "🌙 ✅ <b>Auto-executed</b> at 01:31:00. The order was placed."
-        assert env.phone.buttons() == []
-        report = env.telegram.last.splitlines()
-        assert report[0] == "🌙 <b>Night auto mode placed this trade.</b> Nobody tapped the card within 60 s."
-        assert "✅ <b>Paper trade opened: ETHUSDT LONG 5x</b>" in report
-        assert "auto timer ran out 1 min" in report[-1]
+        assert env.phone.lines()[2] == "📈 <b>Open</b> since 01:31 · 0.0 s"   # the card became the trade
+        assert env.phone.buttons() == [["🔄 Refresh", "✋ Close now"]]
+        assert "Placed by night auto mode" in env.phone.text()
+        assert "card sent 0.0 s → placed by night auto 1 min (total 1 min)" in env.phone.text()
+        assert env.telegram.last == ("🌙 <b>Night auto mode placed this trade.</b> Nobody tapped the card within "
+                                     "60 s. The card above shows it.")
+        assert env.telegram.messages[env.telegram.sent[-1]]["reply_to"] == env.phone.card
         assert 1 not in env.control._timers
         assert await env.control.fire_due() == 0               # it fires once only
 
@@ -179,13 +182,14 @@ async def test_a_night_card_counts_down_and_then_executes_with_the_night_amount(
 async def test_by_day_or_with_auto_mode_off_a_card_just_waits(tmp_path, bitunix):
     async with night(tmp_path, bitunix, at=DAY) as env:
         await signal_post(env)
-        assert env.phone.lines()[-1] == "Waiting for your answer until 13:30."
-        assert "Amount: 5 USDT (default)" in env.phone.lines()
+        assert env.phone.lines()[-1] == "⏳ Edit anything below, then Approve. Open until 13:30."
+        assert env.phone.row("Size").startswith("5 USDT · ")
+        assert env.pictures[0].art.startswith("alert_")         # by day, the new-signal picture
         assert (await card(env)).auto_at is None
     (tmp_path / "off").mkdir()
     async with night(tmp_path / "off", bitunix, AUTO_ENABLED="false") as env:
         await signal_post(env)
-        assert env.phone.lines()[-1] == "Waiting for your answer until 02:00."
+        assert env.phone.lines()[-1] == "⏳ Edit anything below, then Approve. Open until 02:00."
         assert await run_out(env) == 0
         assert await owner_trades(env) == []
 
@@ -193,7 +197,7 @@ async def test_by_day_or_with_auto_mode_off_a_card_just_waits(tmp_path, bitunix)
 async def test_a_manual_trade_at_night_waits_for_approve(tmp_path, bitunix):
     async with night(tmp_path, bitunix) as env:
         await env.phone.send("/trade ETH long entry cmp tp 2100 sl 1900 lev 5")
-        assert env.phone.lines()[-1] == "Waiting for your answer until 02:00."
+        assert env.phone.lines()[-1] == "⏳ Edit anything below, then Approve. Open until 02:00."
         assert await run_out(env) == 0
 
 
@@ -215,8 +219,9 @@ async def test_a_late_card_waits_for_approve(tmp_path, bitunix):
     async with night(tmp_path, bitunix) as env:
         note, last = await held(env, ETH_POST, age=timedelta(minutes=5))
         assert note == "🌙 Night window, but this card waits for Approve: the post was found late."
-        assert last == "Waiting for your answer until 02:00."
-        assert "Amount: 5 USDT (default)" in env.phone.lines()   # a waiting card plans like a daytime card
+        assert last == "⏳ Edit anything below, then Approve. Open until 02:00."
+        assert env.phone.row("Size").startswith("5 USDT · ")     # a waiting card plans like a daytime card
+        assert env.pictures[-1].art == "night"                   # it still came in at night
 
 
 async def test_an_inferred_card_waits_for_approve(tmp_path, bitunix):
@@ -248,9 +253,8 @@ async def test_a_signal_sl_on_the_wrong_side_of_the_entry_waits_for_approve(tmp_
         note, _ = await held(env, "Eth/usdt\nLong position\nEntry cmp\nTp 2100\nSl 2050\nLeverage 5x")
         assert note == ("🌙 Night window, but this card waits for Approve: the signal's SL (2050) was on the "
                         "wrong side of the entry, so the post may be wrong or a number misread.")
-        lines = env.phone.lines()
-        assert "    was 2050: it is on the wrong side of the entry" in lines
-        assert "Amount: 5 USDT (default)" in lines
+        assert env.phone.row("SL").endswith(" <i>(post 2050)</i> ✱")
+        assert env.phone.row("Size").startswith("5 USDT · ")
 
 
 async def test_a_signal_sl_beyond_liquidation_is_replaced_but_still_counts_down(tmp_path, bitunix):
@@ -258,7 +262,7 @@ async def test_a_signal_sl_beyond_liquidation_is_replaced_but_still_counts_down(
     async with night(tmp_path, bitunix) as env:
         await signal_post(env, "Eth/usdt\nLong position\nEntry cmp\nTp 2100\nSl 1500\nLeverage 5x")
         lines = env.phone.lines()
-        assert any(line.startswith("    was 1500: it is at or beyond the estimated liquidation price") for line in lines)
+        assert env.phone.row("SL").endswith(" <i>(post 1500)</i> ✱")
         assert lines[-1] == COUNTDOWN
         assert await run_out(env) == 1
 
@@ -288,10 +292,10 @@ async def test_tapping_edit_stops_the_countdown_and_the_card_keeps_the_night_amo
         await env.phone.tap("TP")
         lines = env.phone.lines()                                # redrawn at once, before the new value comes
         assert lines[-2] == "🌙 You tapped this card, so it will not auto-execute. It waits for your answer."
-        assert lines[-1] == "Waiting for your answer until 02:00."
+        assert lines[-1] == "⏳ Edit anything below, then Approve. Open until 02:00."
         assert 1 not in env.control._timers
         await env.phone.send("2150")
-        assert "Amount: 8 USDT (default)" in env.phone.lines()   # the owner's accepted default
+        assert env.phone.row("Size").startswith("8 USDT · ")     # the owner's accepted default
         assert await run_out(env) == 0
         assert await owner_trades(env) == []
         await env.phone.tap("Approve")
@@ -300,13 +304,43 @@ async def test_tapping_edit_stops_the_countdown_and_the_card_keeps_the_night_amo
         assert (await card(env)).auto_executed is False
 
 
+async def test_why_stops_the_countdown_and_the_pop_up_says_so(tmp_path, bitunix):
+    async with night(tmp_path, bitunix) as env:
+        await signal_post(env, "Eth/usdt\nLong position\nEntry cmp\nTp 2100\nSl 1500\nLeverage 5x")
+        assert env.phone.lines()[-1] == COUNTDOWN
+        await env.phone.tap("Why")
+        assert env.telegram.alerts[-1].startswith("SL 1500 → ")
+        assert env.telegram.alerts[-1].endswith(f"\n\n{WHY_STOPPED}")
+        assert WHY_STOPPED == "🌙 The timer stopped. This card now waits for your Approve."
+        assert env.phone.lines()[-2] == "🌙 You tapped this card, so it will not auto-execute. It waits for your answer."
+        assert (await card(env)).auto_at is None and 1 not in env.control._timers
+        assert await run_out(env) == 0                          # it never fires now
+        assert await owner_trades(env) == []
+        assert env.phone.row("Size").startswith("8 USDT · ")    # it keeps the night amount, like after any tap
+        await env.phone.tap("Approve")
+        [trade] = await owner_trades(env)
+        assert trade.margin == D("8") and (await card(env)).auto_executed is False
+
+
+async def test_a_long_why_at_night_says_in_the_pop_up_that_the_timer_stopped(tmp_path, bitunix):
+    async with night(tmp_path, bitunix) as env:
+        await signal_post(env, "Eth/usdt\nLong position\nEntry cmp\nTp 9000000\nSl 1000\nLeverage 20x")
+        assert env.phone.lines()[-1] == COUNTDOWN
+        await env.phone.tap("Why")
+        assert env.telegram.alerts[-1] == f"{WHY_STOPPED} The reasons are in the reply under the card."
+        assert env.telegram.last.startswith("❔ <b>Why ✱</b>\nLev 20x → 5x: MAX_LEVERAGE is 5")
+        assert env.telegram.last.endswith(WHY_STOPPED)
+        assert await run_out(env) == 0
+
+
 async def test_approve_during_the_countdown_places_the_trade_as_an_approval(tmp_path, bitunix):
     async with night(tmp_path, bitunix) as env:
         await signal_post(env)
         await env.phone.tap("Approve")
         done = await card(env)
         assert (done.status, done.auto_executed) == (CardStatus.EXECUTED, False)
-        assert env.phone.lines()[-1] == "✅ <b>Approved</b> at 01:30:00. The order was placed."
+        assert env.phone.lines()[2].startswith("📈 <b>Open</b> since 01:30")
+        assert "Placed by night auto mode" not in env.phone.text()
         assert await run_out(env) == 0
         assert len(await owner_trades(env)) == 1
 
@@ -358,7 +392,7 @@ async def test_a_channel_edit_stops_the_countdown(tmp_path, bitunix):
         await env.pipeline.edited_post(post(edited, env.posts, posted_at=NIGHT, edited_at=NIGHT))
         assert env.phone.lines(countdown)[-2] == ("🌙 The channel edited this post, so the card will not "
                                                   "auto-execute. It waits for your answer.")
-        assert "TP: 2150 (signal)" in env.phone.lines(countdown)
+        assert env.phone.row("TP", countdown) == "2150"
         assert await run_out(env) == 0
 
 
@@ -383,9 +417,9 @@ async def test_a_restart_never_resumes_a_countdown(tmp_path, bitunix):
                 "🌙 The bot restarted while this card was counting down, so it will not auto-execute. "
                 "It waits for your answer.")
             hello = env.telegram.last.splitlines()
-            assert ("1 night card(s) were counting down when the bot stopped. They will not auto-execute; "
+            assert ("🌙 1 night card(s) were counting down when the bot stopped. They will not auto-execute; "
                     "they wait for Approve.") in hello
-            assert "🌙 Night auto mode is on: 00:00 to 07:00 (Africa/Lagos)." in hello
+            assert "<code>└ Night    </code>auto on, 00:00 to 07:00 (Africa/Lagos)" in hello
             assert await run_out(env) == 0
         finally:
             await env.control.stop()
@@ -420,8 +454,8 @@ async def test_max_auto_trades_per_night_is_counted_since_the_window_opened(tmp_
         assert env.phone.lines()[-2] == ("🌙 Auto mode did not place this trade: Auto mode has placed 1 trades "
                                          "tonight; MAX_AUTO_TRADES_PER_NIGHT is 1. The card waits for your answer.")
         await env.phone.send("/status")
-        assert ("Auto mode: on, window 00:00 to 07:00 (Africa/Lagos), inside it now. Auto trades tonight: 1 of 1. "
-                "Cards counting down: 0") in env.telegram.last.splitlines()
+        assert ("<code>├ Auto     </code>on, window 00:00 to 07:00 (Africa/Lagos), inside it now. Auto trades "
+                "tonight: 1 of 1. Cards counting down: 0") in env.telegram.last.splitlines()
 
 
 async def test_reaching_the_daily_loss_limit_switches_auto_mode_off(tmp_path, bitunix):
@@ -468,15 +502,19 @@ async def test_auto_on_lists_the_settings_it_will_use(tmp_path, bitunix):
         await env.phone.send("/auto on")
         assert env.telegram.last.splitlines() == [
             "🌙 <b>Auto mode is switched on.</b>",
-            "Window: 00:00 to 07:00 (Africa/Lagos). It is inside the window now.",
-            "A channel card that arrives in the window is placed after 60 s if you do not tap it, with 8 USDT "
-            "(NIGHT_AMOUNT_USDT), and only if every guard passes. Any tap stops the countdown.",
-            "At most 2 auto trades per night (MAX_AUTO_TRADES_PER_NIGHT). Auto mode switches itself off when "
-            "today's loss reaches 10 USDT (DAILY_LOSS_LIMIT_USDT).",
+            "<code>├ Window     </code>00:00 to 07:00 (Africa/Lagos), inside it now",
+            "<code>├ Wait       </code>60 s without a tap, then it places the trade",
+            "<code>├ Amount     </code>8 USDT (NIGHT_AMOUNT_USDT)",
+            "<code>├ Per night  </code>at most 2 trades (MAX_AUTO_TRADES_PER_NIGHT)",
+            "<code>└ Stops      </code>when today's loss reaches 10 USDT (DAILY_LOSS_LIMIT_USDT)",
+            "Only a channel card that arrives in the window counts down, and only if every guard passes. "
+            "Any tap stops the countdown.",
             "Never auto-executed: manual cards, LATE cards, an inferred pair or direction, a signal whose own SL "
             'was on the wrong side of the entry, and a "sell" with no TP and no SL.',
             "/settings shows every setting. /auto off switches it off.",
         ]
+        assert env.telegram.messages[env.telegram.sent[-1]]["photo"] is not None   # with the night picture
+        assert env.pictures[-1].art == "night"
 
 
 async def test_the_export_marks_the_trades_auto_mode_placed(tmp_path, bitunix):
@@ -562,8 +600,9 @@ async def test_a_version_5_database_keeps_its_cards_and_signals(tmp_path):
     old.close()
 
     async with await Store.open(path) as store:
-        assert await store.schema_version() == 6
+        assert await store.schema_version() == len(MIGRATIONS)
         assert (await store.get_signal(1)).signal == Signal("ETHUSDT", Direction.SHORT)
         [kept] = await store.waiting_cards()
-        assert (kept.night, kept.auto_at, kept.auto_note, kept.auto_executed) == (False, None, "", False)
+        assert (kept.night, kept.auto_at, kept.auto_note, kept.auto_executed, kept.photo) == (
+            False, None, "", False, False)
         assert await store.count_auto_executed(NIGHT - timedelta(days=1)) == 0

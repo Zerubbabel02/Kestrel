@@ -14,6 +14,8 @@ Milestones 1 to 5 are built. The listener reads the signal channel and every sig
 
 Milestone 7 adds what is needed to run the bot on a Linux server: a systemd service, a setup script and an update script. [DEPLOY.md](DEPLOY.md) walks through the move to an AWS server, from the AWS console to the first start.
 
+The UI redesign (step 1) gives the bot a new look: cards are pictures with the kestrel mascot and a short "tree" caption, one message follows each trade from the card to its result, and there are a home screen (`/start`), ✋ Close now on open trades and share cards (`/card`). Nothing about trading changed: every guard, approval rule, night auto rule and risk calculation is as it was.
+
 | # | Milestone | State |
 |---|---|---|
 | 1 | Skeleton and parser | Done |
@@ -209,59 +211,57 @@ The bot talks to one person: the Telegram user whose ID is `OWNER_ID`, in the pr
 
 ### The card
 
-Every signal becomes a card: each signal from the channel, and each trade you make yourself. This one came from `/trade ETH long entry cmp lev 5`:
+Every signal becomes a card: each signal from the channel, and each trade you make yourself. A card is a picture with a caption. The picture shows the pair, LONG or SHORT, market or limit entry and the time of the post, next to a cartoon of the kestrel (a different one each time). The caption holds the plan:
 
 ```
-PAPER · MANUAL
-ETHUSDT LONG
-Manual trade · posted 14 Nov 16:00
-  ETH long entry cmp lev 5
-Pair: ETHUSDT (signal)
-Direction: LONG (signal)
-Entry: market, about 1853.59 (signal)
-TP: 2001.87 (default)
-SL: 1779.45 (default)
-Leverage: 5x (signal)
-Amount: 5 USDT (default)
+🟢 JCT/USDT · LONG · 5x
+PAPER · from WILSON SPACE · 13:43
+▸ the post (tap to unfold)
+🎯 Plan
+├ Entry  market ≈ 0.002091
+├ TP     0.002258 (post 0.6) ✱
+├ SL     0.002008 (post 0.00172) ✱
+├ Lev    5x (post 6x) ✱
+└ Size   5 USDT · 25 USDT position
+⚖️ Risk
+├ At SL  −1.02 USDT
+├ At TP  +1.97 USDT
+└ Liq    ≈ 0.001707
+✱ changed by your limits · now 0.002091, up 1.95% since the post
+⏳ Edit anything below, then Approve. Open until 14:13.
 
-Position: 24.1 USDT (0.013 ETH)
-Liquidation: about 1487.33
-Loss at SL: 0.99 USDT
-Gain at TP: 1.9 USDT
-Price now: 1853.59 at 16:00:34
-Moved: 0% since the post
-
-Waiting for your answer until 16:30.
-
-[ Amount ] [ Leverage ]
-[ Entry ] [ TP ] [ SL ]
+[ 💵 Amount ] [ ⚡ Leverage ] [ 📍 Entry ]
+[ 🎯 TP ] [ 🛡️ SL ] [ ❔ Why ✱ ]
 [ ✅ Approve ] [ ❌ Reject ]
 ```
 
-- The first line holds the badges: `PAPER` or `LIVE`, then `MANUAL`, `LATE`, `DIRECTION INFERRED` or `PAIR INFERRED` when they apply. A post is `LATE` when it was more than 60 seconds old when the bot first saw it.
-- A card from the channel names the channel and the time of the post. A late one also says how old the post was when it was found.
-- The word after each value says where it came from: `signal`, `default`, `edited` or `capped`. A value that was given but not used shows what it was and why, on the line below it.
-- Under the numbers the card lists what stands in the way of the trade, in three groups: **Cannot be placed**, **Needs a second tap on Approve**, and **Notes**.
+- The first line names the trade. 🟢 is a long, 🔴 a short.
+- The second line holds the badges: `PAPER` or `LIVE`, then `MANUAL`, `LATE`, `DIRECTION INFERRED` or `PAIR INFERRED` when they apply. A post is `LATE` when it was more than 60 seconds old when the bot first saw it. Then where the signal came from (the channel's name is a link to the post) and when it was posted. A late one also says how old the post was when it was found.
+- A value your limits changed shows what the post said and a ✱. **❔ Why ✱** then explains each change in a pop-up. A value you typed shows in bold with ✎. A value the post did not give at all says `(default)`.
+- Under the numbers the card lists what stands in the way of the trade, one line each: **⛔ Cannot be placed**, **⚠️ Needs a second tap**, and ℹ️ notes.
 - A pair that Bitunix does not list still gets a card. It says "not tradable on Bitunix" and has only the Reject button.
+- The picture never names the channel: pictures get shared.
 
 The prices on a card are from the moment it was last drawn. The card is drawn again each time you edit it or tap Approve.
 
-The last line says where the card stands: waiting until a time, approved, rejected or expired. A night card that counts down says `🌙 Auto-executes at 01:31:00` instead (see "Night auto mode" below).
+The last line says where the card stands: waiting until a time, rejected or expired. A night card that counts down says `🌙 Auto-executes at 01:31:00` instead (see "Night auto mode" below).
+
+A caption may be 1024 characters at most, so the post is shortened to about 300 characters, and folded away until you tap it. If a picture cannot be drawn or sent, the same caption arrives as a plain text message: a signal is never lost because of a picture.
 
 ### Editing
 
-Tap **Amount**, **Leverage**, **Entry**, **TP** or **SL**. The bot asks for the new value and takes your next message as the answer. The same card is then redrawn in place.
+Tap **Amount**, **Leverage**, **Entry**, **TP** or **SL**. The bot asks under the card, showing the value it has now and the price, and takes your next message as the answer. It then says what the new value does (`✅ TP set to 0.0023 (your edit)` and the gain at the TP), and the same card is redrawn in place.
 
 - For Entry, a number makes a limit order at that price, and `market` goes back to a market order.
 - `reset` takes your own edit away again, so the card returns to the signal's value or the default.
-- `/cancel` drops the question and changes nothing.
+- **↩️ Keep** under the question, or `/cancel`, drops the question and changes nothing.
 - A stop loss or take profit that cannot be used (on the wrong side of the entry, or too close to liquidation) is not saved. The bot says why.
 
 ### Approve, Reject and expiry
 
 **Approve** works the plan out again at that moment and runs every guard again. Then one of three things happens:
 
-- **Nothing stands in the way:** the paper broker places the order and the bot reports it.
+- **Nothing stands in the way:** the paper broker places the order, and the card turns into the open trade (see "After the order" below).
 - **Something refuses the trade** (trading is paused, a position is already open on the pair, the balance is too low, the call is over): nothing is placed, a pop-up says why, and the card stays open. After you have fixed the cause, Approve works.
 - **A warning** (the price has run more than `SLIPPAGE_LIMIT_PCT`, or has already reached the signal's take profit): nothing is placed, a pop-up shows the warning, and the button changes to **⚠️ Approve anyway**. A second tap within two minutes places the order. After two minutes, or after an edit, the bot warns again with fresh numbers.
 
@@ -283,7 +283,9 @@ When it is on and a channel signal arrives inside the night window (`AUTO_WINDOW
 - If a guard stands in the way, nothing is placed. The card says why (`🌙 Auto mode did not place this trade: ...`) and then waits for Approve like a daytime card, until `CARD_TTL_MIN`. A warning that would need a second tap by day (the price has run past `SLIPPAGE_LIMIT_PCT`, or has reached the signal's TP) also makes auto mode skip.
 - A night card keeps the night amount for its whole life, even after you tap it, unless you edit the amount. Approve places what the card shows.
 
-**What stops a countdown.** Any tap on the card (an edit button, Approve, Reject), a channel edit of the post, `/auto off` (or `/set AUTO_ENABLED false`), and a restart of the bot. The card says which one. A stopped countdown never starts again: the card waits for your answer. `/pause` does not stop a countdown, but the pause guard refuses the trade when it runs out.
+A card that arrives inside the window while auto mode is on carries the night watch picture, whether it counts down or waits.
+
+**What stops a countdown.** Any tap on the card (an edit button, Approve, Reject, Why ✱), a channel edit of the post, `/auto off` (or `/set AUTO_ENABLED false`), and a restart of the bot. The card says which one. A stopped countdown never starts again: the card waits for your answer. `/pause` does not stop a countdown, but the pause guard refuses the trade when it runs out.
 
 **What never auto-executes.** These cards get no countdown, even inside the window. Each says why, and waits for Approve with the daytime amount:
 
@@ -304,9 +306,30 @@ A card that arrives inside the window and counts down past `AUTO_WINDOW_END` sti
 
 ### After the order
 
-- When the order is placed, the bot reports the fill price, the quantity, the fee, the TP and SL, and the time each stage took (posted → detected → card sent → approved → order confirmed).
-- A limit order is reported when it is placed, when it fills, and when it is cancelled after `LIMIT_TTL_MIN`.
-- When a position closes, the bot reports how it ended (take profit, stop loss, liquidation, `MAX_HOLD_HOURS`, or `/close`) and the result after fees.
+The card stays one message for the trade's whole life. Its caption changes:
+
+- **Open:** `📈 Open since 14:02 · 8 min`, then the entry, the price now, the result so far (after both fees), the TP and the SL. **🔄 Refresh** fetches the price again. A folded **🧾 Fill details** holds the fill price, the quantity, the fee, the liquidation estimate and the time each stage took (posted → detected → card sent → approved → order confirmed).
+- **Waiting to fill** (a limit order): its price, the TP and SL it will get, and when it is cancelled if it has not filled. **✋ Cancel order** cancels it, after asking.
+- **Closed:** how it ended (take profit, stop loss, by you, at the time limit, or liquidated), when it opened and closed, the result in USDT and in % of the margin, and how long it was held.
+
+A limit order that fills, and one that is cancelled, also get a short reply under the card, so you are told. A night auto trade gets one too.
+
+**✋ Close now** on an open trade asks first, under the card: the price, the result it would give, and that it closes at the market price, win or lose. **✅ Yes, close it** closes it the same way as `/close`. **↩️ Keep it open** takes the question away.
+
+When a trade closes, a **result picture** follows: the result in % of the margin, big, with the USDT amount, the entry, the exit and how long it was held. A loss, a win, and a big win (the whole margin or more) each get their own cartoons. Under it:
+
+- **🖼️ Share** makes a share card. The bot asks whether to show the USDT amount: **💵 % and USDT**, or **🙈 Only %**. **🎲 Another picture** draws it again with another cartoon. Hold the picture to forward or save it.
+- **📈 Stats** sends `/stats`. **🗑️ Delete** removes the message.
+
+`/card JCT` makes a share card of the latest closed trade on that pair, and `/card` alone of the latest closed trade of all.
+
+### Home and status
+
+`/start` shows the welcome picture, your desk (mode, balance, open trades, channel, night auto) and the list of commands, folded away until you tap it. Its buttons do what the commands do: 📊 Status, 📂 Positions, 📈 Stats, ⚙️ Settings, 🌙 Night auto and ⏸️ Pause (▶️ Resume while paused). 🌙 Night auto only says whether auto mode is on: switching it on is always a typed `/auto on`.
+
+`/status` is a picture of the paper balance, its change since the start, the trades won and lost, and the night window when auto mode is on. The caption gives the balance in one line and folds the rest away: the pause switch, auto mode, the channel, open trades, waiting cards, the free balance and today's result. **🔄 Refresh** draws it again.
+
+The bot's own profile photo is set by you, once: in `@BotFather` send `/setuserpic`, choose the bot, and send `advisor/design/art/cartoon/avatar.png`.
 
 ### What happens to each channel post
 
@@ -342,8 +365,9 @@ Send `/trade` followed by the trade, or a photo with the trade as its caption:
 
 | Command | What it does |
 |---|---|
-| `/start` | Says what the bot does and lists the commands. |
-| `/status` | Mode, pause switch, auto mode (its window, auto trades tonight, cards counting down), whether the channel is being read, open positions, waiting cards, free balance, today's result. |
+| `/start` | The home screen: a welcome picture, your desk, the list of commands, and buttons for the common ones. |
+| `/status` | A picture of the balance and the results, and the details: pause switch, auto mode (its window, auto trades tonight, cards counting down), whether the channel is being read, open positions, waiting cards, free balance, today's result. |
+| `/card <pair>` | A share card of the latest closed trade on that pair, with or without the USDT amount. `/card` alone takes the latest closed trade of all. |
 | `/positions` | Open positions and waiting limit orders, with the result so far. |
 | `/trade <text>` | Makes a card for a trade of your own. |
 | `/close <pair>` | Closes the position on that pair at the market price, or cancels its waiting limit order. Works while paused. |
@@ -369,7 +393,9 @@ Send `/trade` followed by the trade, or a photo with the trade as its caption:
 | [kestrel/market.py](kestrel/market.py) | Bitunix public data: trading pairs, prices, position tiers, past prices. No API key. |
 | [kestrel/risk.py](kestrel/risk.py) | Turns a `Signal` into a `TradePlan`, with all fallbacks, and checks the guards. |
 | [kestrel/bot.py](kestrel/bot.py) | The control bot: cards, edits, Approve and Reject, manual trades, commands. |
-| [kestrel/cards.py](kestrel/cards.py) | The words of a card and of the trade reports. No Telegram in it, only text. |
+| [kestrel/cards.py](kestrel/cards.py) | The words of every message, its buttons, and what goes on each picture. No Telegram in it, only text. |
+| [kestrel/picture.py](kestrel/picture.py) | Draws the pictures (1200×675) with Pillow: signal, result, share, status, welcome, night. Picks the cartoon for each. |
+| [kestrel/assets/](kestrel/assets/) | The kestrel cartoons (`art/`, JPEG) and the two fonts with their licences (`fonts/`, Space Grotesk and Inter, both under the SIL Open Font License). |
 | [kestrel/stats.py](kestrel/stats.py) | The numbers behind `/stats` and the CSV files behind `/export`. |
 | [kestrel/brokers/paper.py](kestrel/brokers/paper.py) | The paper broker: simulated trades at live prices. |
 | [kestrel/brokers/base.py](kestrel/brokers/base.py) | What every broker can do. The live broker will follow the same interface. |
@@ -524,6 +550,10 @@ Control bot:
 - A limit entry more than `SLIPPAGE_LIMIT_PCT` away from the market price gets the slippage warning, also when you typed that entry yourself.
 - `/stats` calls fewer than 30 closed trades a small sample. The 30 is a rule of thumb in [kestrel/stats.py](kestrel/stats.py), not a setting.
 - A card that Telegram could not deliver (the bot's connection was down at that moment) is not sent again. The signal and its baseline trade are still recorded, and the event log says `card_not_sent`.
+- A card's picture is drawn when it is sent, and again only when the entry changes or the channel edits the post. Other edits change the caption, not the picture.
+- Which cartoon was used last for each kind of picture is kept in memory, so the first picture after a restart may repeat the last one.
+- Drawing a picture takes a few hundred milliseconds on the server. It runs beside the bot, so nothing waits for it, but a card arrives that much later than a text would.
+- Cards sent before the redesign stay text messages. They are still edited, as text, through the rest of their trade.
 
 Night auto mode:
 

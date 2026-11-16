@@ -427,7 +427,7 @@ async def test_a_version_3_database_gets_the_cards_table(tmp_path):
     old.close()
 
     async with await Store.open(path) as store:
-        assert await store.schema_version() == len(MIGRATIONS) == 6
+        assert await store.schema_version() == len(MIGRATIONS) == 7
         assert (await store.get_signal(1)).signal == Signal("AKEUSDT", Direction.LONG)   # nothing lost
         card = await store.add_card(Card(id=0, signal_id=1, status=CardStatus.WAITING,
                                          created_at=POSTED, expires_at=POSTED + timedelta(minutes=30)))
@@ -446,10 +446,45 @@ async def test_a_version_4_database_gets_the_signal_ledger(tmp_path):
     old.close()
 
     async with await Store.open(path) as store:
-        assert await store.schema_version() == 6
+        assert await store.schema_version() == 7
         record = await store.get_signal(1)
         assert (record.signal, record.post_price, record.baseline) == (Signal("AKEUSDT", Direction.LONG), None, None)
         assert await store.price_ranges() == {}
+
+
+async def test_a_version_6_database_gets_the_photo_column_and_keeps_everything(tmp_path):
+    """The UI redesign adds one column. Tried on a copy, made here, never on a real kestrel.db."""
+    path = tmp_path / "copy.db"
+    old = sqlite3.connect(path)   # the database as Milestone 7 left it, with a card that became a trade
+    old.executescript("".join(MIGRATIONS[:6]) + "PRAGMA user_version = 6;")
+    old.execute(
+        "INSERT INTO signals (source, posted_at, detected_at, raw_text, pair, direction) "
+        "VALUES ('channel', '2026-11-14T09:30:00+00:00', '2026-11-14T09:30:01+00:00', 'x', 'ETHUSDT', 'LONG')"
+    )
+    old.execute(
+        "INSERT INTO trades (signal_id, book, mode, status, pair, direction, leverage, quantity, entry_kind, "
+        "take_profit, stop_loss, mmr, margin, created_at, checked_at) VALUES (1, 'owner', 'paper', 'open', "
+        "'ETHUSDT', 'LONG', 5, '0.012', 'market', '2100', '1900', '0.005', '4.8', "
+        "'2026-11-14T09:31:00+00:00', '2026-11-14T09:31:00+00:00')"
+    )
+    old.execute(
+        "INSERT INTO cards (signal_id, status, created_at, expires_at, text, message_id, trade_id, night, "
+        "auto_note) VALUES (1, 'executed', '2026-11-14T09:30:01+00:00', '2026-11-14T10:00:01+00:00', "
+        "'the old card', 55, 1, 1, '')"
+    )
+    old.commit()
+    old.close()
+
+    async with await Store.open(path) as store:
+        assert await store.schema_version() == len(MIGRATIONS) == 7
+        card = await store.card_for_trade(1)
+        # A card from before the redesign is a text message: it is edited as text from now on.
+        assert (card.id, card.photo, card.text, card.message_id, card.night) == (1, False, "the old card", 55, True)
+        assert (await store.get_signal(1)).signal == Signal("ETHUSDT", Direction.LONG)
+        assert [trade.id for trade in await store.active_trades()] == [1]
+        await store.save_card(replace(card, photo=True))
+        assert (await store.get_card(1)).photo is True
+        assert await store.card_for_trade(99) is None
 
 
 # --------------------------------------------------------------------------
