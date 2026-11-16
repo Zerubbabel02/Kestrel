@@ -328,7 +328,9 @@ def test_a_long_reason_is_cut_to_one_line_and_cannot_break_the_message():
 def test_an_inferred_pair_or_direction_is_explained():
     text = body(jct_record(jct_signal(direction_inferred=True, pair_inferred=True)))
     assert "ℹ️ <b>Direction inferred</b>: the TP is above the SL." in text
-    assert "ℹ️ <b>Pair inferred</b>: it is the only pair the post names." in text
+    assert "ℹ️ <b>Pair inferred</b>: a line of the post starts with the coin name JCT." in text
+    pair_only = body(jct_record(jct_signal(pair_inferred=True)))
+    assert "ℹ️ <b>Pair inferred</b>: it is the only pair the post names." in pair_only
     short = body(jct_record(Signal("JCTUSDT", SHORT, direction_inferred=True)))
     assert "ℹ️ <b>Direction inferred</b>: the TP is below the SL." in short
 

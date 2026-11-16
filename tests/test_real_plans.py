@@ -79,9 +79,17 @@ def replaced(plan):
     return {change.field for change in plan.changes}
 
 
+# Real signals whose pair was not in the recording of 2026-11-14, so there are no rules or tiers to plan with.
+# Record the pair's tiers_*.json and its trading_pairs.json row, then move the post into PRICES and EXPECTED.
+NOT_RECORDED = {
+    "signal_jct_no_pair_no_direction.txt",   # JCTUSDT, posted 2026-11-16 08:29 Lagos time
+}
+
+
 def test_every_real_signal_is_checked_here():
     signals = {name for name, signal in PARSED.items() if signal is not None}
-    assert set(EXPECTED) == signals == set(PRICES)
+    assert set(EXPECTED) == signals - NOT_RECORDED == set(PRICES)
+    assert NOT_RECORDED <= signals
 
 
 @pytest.mark.parametrize("name", sorted(EXPECTED))

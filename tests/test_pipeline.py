@@ -151,6 +151,31 @@ async def test_an_inferred_signal_says_so_on_its_card(tmp_path, bitunix):
         assert (await env.store.get_signal(1)).signal.is_inferred
 
 
+COIN_NAME_POST = "Morning food again\nAin is showing a powerful demand\nTp 0.5\nSl 0.083\nLeverage 7x"
+
+
+async def test_a_post_with_only_a_coin_name_gets_a_card_with_both_parts_inferred(tmp_path, bitunix):
+    async with channel(tmp_path, bitunix) as env:
+        await started(env)
+        assert await env.pipeline.new_post(post(COIN_NAME_POST, 101)) == SIGNAL
+        lines = env.phone.lines()
+        assert lines[0] == "🟢 <b>AIN/USDT · LONG · 5x</b>"   # 7x, cut to MAX_LEVERAGE
+        assert lines[1].startswith("<code>PAPER</code> <code>DIRECTION INFERRED</code> <code>PAIR INFERRED</code> · ")
+        assert "ℹ️ <b>Pair inferred</b>: a line of the post starts with the coin name AIN." in lines
+        assert (await env.store.get_signal(1)).signal.is_inferred
+
+
+async def test_a_coin_name_post_that_repeats_an_open_trade_is_an_update_not_a_card(tmp_path, bitunix):
+    async with channel(tmp_path, bitunix) as env:
+        await started(env)
+        await env.pipeline.new_post(post(real("signal_ain_no_direction.txt"), 101))   # TP 0.5, SL 0.083
+        assert await env.pipeline.new_post(post("Ain 🔥🔥🔥\nTp 0.5\nSl 0.08300", 102)) == UPDATE
+        assert "• AINUSDT LONG (baseline book): it names AIN" in env.telegram.last.splitlines()
+        assert await env.store.count_signals() == 1 and len(env.phone.cards) == 1
+        # New levels for the same coin are a new call.
+        assert await env.pipeline.new_post(post("Ain again\nTp 0.6\nSl 0.09", 103)) == SIGNAL
+
+
 async def test_a_pair_bitunix_does_not_list_still_gets_a_card(tmp_path, bitunix):
     async with channel(tmp_path, bitunix) as env:
         await started(env)

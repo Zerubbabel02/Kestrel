@@ -401,7 +401,10 @@ def _inferred(signal: Signal) -> list[str]:
     if signal.direction_inferred:
         where = "above" if signal.direction is Direction.LONG else "below"
         lines.append(f"ℹ️ <b>Direction inferred</b>: the TP is {where} the SL.")
-    if signal.pair_inferred:
+    if signal.pair_inferred and signal.direction_inferred:   # the parser's coin-name rule
+        coin = escape(signal.pair.removesuffix("USDT"))
+        lines.append(f"ℹ️ <b>Pair inferred</b>: a line of the post starts with the coin name {coin}.")
+    elif signal.pair_inferred:
         lines.append("ℹ️ <b>Pair inferred</b>: it is the only pair the post names.")
     return lines
 

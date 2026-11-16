@@ -452,6 +452,45 @@ def test_direction_is_not_inferred_without_solid_evidence(text):
 
 
 # --------------------------------------------------------------------------
+# Inferred pair and direction: a coin name starting a line, then TP and SL
+# --------------------------------------------------------------------------
+
+LISTED = {"JCTUSDT", "AINUSDT", "BTCUSDT"}
+
+
+def test_a_coin_name_starting_a_line_gives_the_pair_and_the_levels_the_direction():
+    signal = signal_from("Morning food again\nJct is showing a powerful demand\nTp 0.6\nSl 0.001720\n"
+                         "Leverage 6x\n\nDon't miss out", LISTED)
+    assert (signal.pair, signal.direction) == ("JCTUSDT", Direction.LONG)
+    assert signal.pair_inferred and signal.direction_inferred
+    assert (signal.take_profits, signal.stop_loss, signal.leverage) == ((D("0.6"),), D("0.00172"), 6)
+
+
+def test_a_coin_name_with_tp_below_sl_is_a_short():
+    signal = signal_from("Btc looking weak\nEntry 65000\nTp 62000\nSl 66500", LISTED)
+    assert (signal.pair, signal.direction) == ("BTCUSDT", Direction.SHORT)
+    assert signal.pair_inferred and signal.direction_inferred
+
+
+@pytest.mark.parametrize("text, known", [
+    ("Jct is showing a powerful demand\nTp 0.6\nSl 0.00172", None),          # no list to check the coin
+    ("Doge is showing a powerful demand\nTp 0.6\nSl 0.00172", LISTED),       # not a coin Bitunix lists
+    ("The jct chart is strong\nTp 0.6\nSl 0.00172", LISTED),                 # the coin does not start the line
+    ("Jct is showing a powerful demand\nTp 0.6", LISTED),                    # no SL
+    ("Tp 0.6\nSl 0.00172\nJct is showing a powerful demand", LISTED),        # TP and SL are not below it
+    ("Jct is showing a powerful demand\n\nTp 0.6\nSl 0.00172", LISTED),      # ...nor in its paragraph
+    ("Jct tp hit 🔥\nTp 0.6\nSl 0.00172", LISTED),                           # a result: hit
+    ("Jct 🔥🔥\nCheck out your profit\nTp 0.6\nSl 0.00172", LISTED),         # a result: profit
+    ("Jct closed in profit\nTp 0.6\nSl 0.00172", LISTED),                    # a result: closed
+    ("Still holding ain/usdt\n\nJct is strong\nTp 0.6\nSl 0.00172", LISTED),   # a pair is written out
+])
+def test_a_coin_name_needs_a_listed_coin_and_levels_below_and_no_result_words(text, known):
+    result = parse_post(text, known)
+    assert result.signal is None
+    assert result.reason.startswith("no direction")
+
+
+# --------------------------------------------------------------------------
 # Inferred pair: a direction, and one pair somewhere else in the post
 # --------------------------------------------------------------------------
 

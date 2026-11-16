@@ -1289,7 +1289,8 @@ class ControlBot:
         symbols = self.market.symbols or None   # no list yet (Bitunix unreachable at startup): accept any coin
         text = draft.text
         result = parse_post(text, symbols)
-        if result.signal is None:
+        # Both parts inferred means only a coin name with a TP and an SL: ask the owner, do not guess.
+        if result.signal is None or (result.signal.pair_inferred and result.signal.direction_inferred):
             pair, direction = stated_parts(text, symbols)
             pair, direction = draft.pair or pair, draft.direction or direction
             if pair is None:

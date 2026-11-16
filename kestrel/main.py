@@ -131,7 +131,10 @@ def describe(signal: Signal) -> str:
     else:
         entry = "not stated"
 
-    pair_note = "  (inferred: the only pair the post names)" if signal.pair_inferred else ""
+    if signal.pair_inferred and signal.direction_inferred:
+        pair_note = "  (inferred: a line of the post starts with this coin name)"
+    else:
+        pair_note = "  (inferred: the only pair the post names)" if signal.pair_inferred else ""
     direction_note = "  (inferred: from TP and SL)" if signal.direction_inferred else ""
     rows = {
         "Pair": signal.pair + pair_note,

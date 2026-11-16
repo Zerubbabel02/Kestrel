@@ -16,6 +16,9 @@ from conftest import SAMPLES
 
 LONG, MARKET = Direction.LONG, EntryKind.MARKET
 
+# The bot parses with Bitunix's list of pairs. These are the ones the posts name, all listed there.
+BITUNIX_PAIRS = frozenset({"AINUSDT", "AKEUSDT", "ETHUSDT", "HOMEUSDT", "JCTUSDT", "TAUSDT"})
+
 # File name -> the signal it must give, or None when it is not a signal.
 EXPECTED = {
     # Promotions and adverts.
@@ -52,13 +55,23 @@ EXPECTED = {
         "ETHUSDT", LONG, entry_kind=MARKET, take_profits=(D("2300"),), stop_loss=D("1930"), leverage=30,
         pair_inferred=True,
     ),
+
+    # No pair written out and no direction word: only "Jct" starting a line, with a TP and an SL below.
+    "signal_jct_no_pair_no_direction.txt": Signal(
+        "JCTUSDT", LONG, take_profits=(D("0.6"),), stop_loss=D("0.00172"), leverage=6,
+        direction_inferred=True, pair_inferred=True,
+    ),
 }
 
 
 @pytest.mark.parametrize("name", sorted(EXPECTED))
 def test_real_post(name, sample):
-    result = parse_post(sample(f"real/{name}"))
+    result = parse_post(sample(f"real/{name}"), BITUNIX_PAIRS)
     assert result.signal == EXPECTED[name], result.reason
+
+
+def test_the_coin_name_post_needs_the_bitunix_list(sample):
+    assert parse_post(sample("real/signal_jct_no_pair_no_direction.txt")).signal is None
 
 
 def test_every_real_post_has_an_expected_result():
@@ -66,6 +79,7 @@ def test_every_real_post_has_an_expected_result():
     assert saved == set(EXPECTED)
 
 
-def test_only_the_two_unusual_posts_are_marked_inferred():
+def test_only_the_three_unusual_posts_are_marked_inferred():
     inferred = {name for name, signal in EXPECTED.items() if signal and signal.is_inferred}
-    assert inferred == {"signal_ain_no_direction.txt", "signal_eth_30x_pair_in_sentence.txt"}
+    assert inferred == {"signal_ain_no_direction.txt", "signal_eth_30x_pair_in_sentence.txt",
+                        "signal_jct_no_pair_no_direction.txt"}

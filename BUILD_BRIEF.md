@@ -79,10 +79,11 @@ Expected result: `AKEUSDT`, LONG, entry = market ("CMP" means current market pri
 Rules:
 
 - A post is a signal only if it has a **pair** and a **direction** (long/short/buy/sell). Entry, TP, SL and leverage are optional and get fallbacks.
-- Two gaps are **inferred** from the rest of the post. Both come from real posts on the channel. An inferred signal is marked on its card (section 4) and **never auto-executes** (section 7).
+- Some gaps are **inferred** from the rest of the post. Each rule comes from a real post on the channel. An inferred signal is marked on its card (section 4) and **never auto-executes** (section 7).
   - **Direction inferred:** the post has no direction word, but has a pair on a line of its own with a TP and an SL below it. TP above SL means long; TP below SL means short. Real example: `Ain/usdt`, `Morning food`, `Entry Cmp`, `Tp 0.5`, `Sl 0.08300`, `Leverage 7`.
   - **Pair inferred:** the post has a direction but no pair near it, and the whole post names exactly one pair. That pair is used. Real example: `Eth/usdt previous hit Sl after little movement`, then `Long position` in a later paragraph.
-  - Nothing else is inferred. A post that needs both a pair and a direction worked out is not a signal.
+  - **Pair and direction inferred:** the post has no direction word and no pair written out, but a line starts with a bare coin name that is on Bitunix's list, with a TP and an SL below it. The pair comes from the coin and the direction from the TP and SL, as above. The card is marked both PAIR INFERRED and DIRECTION INFERRED. Real example (WILSON SPACE, 16 Nov 2026): `Morning food again`, `Jct is showing a powerful demand`, `Tp 0.6`, `Sl 0.001720`, `Leverage 6x`. Result posts stay as they are today and get no card: a post that says hit, profit or closed (also hits, profits, close, closing), or that repeats the TP and SL of an open trade for that pair. The update rules below apply to them. Manual trades (section 5) still ask the owner for the direction. (Added by the owner, 16 Nov 2026.)
+  - Nothing else is inferred. Apart from the case just above, a post that needs both a pair and a direction worked out is not a signal.
 - In the sample above, "still holding home/usdt" must **not** become a signal for HOMEUSDT. Anchor the pair to the block that contains the direction line.
 - Normalise pairs: `Ake/usdt`, `AKE-USDT`, `ake usdt`, `$AKE` all become `AKEUSDT`. Validate against Bitunix's trading-pairs list. If the pair is not listed, still send a card, marked "not tradable on Bitunix", with Approve disabled.
 - Entry: `cmp`, `market`, `now` mean market. A number means a price. A range (`0.0026-0.0027`) is stored as a range; use the midpoint as the reference price.

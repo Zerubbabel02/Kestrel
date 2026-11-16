@@ -158,7 +158,7 @@ class Pipeline:
             log.info("Post %d has no text (a picture or a service message): ignored", post.message_id)
             return IGNORED
         result = parse_post(post.text, self._market.symbols or None)
-        if result.signal is not None:
+        if result.signal is not None and not await self._repeats_an_open_trade(result.signal):
             return await self._signal(post, result.signal, post.posted_at)
 
         about = await self._open_trades_about(post.text)
@@ -230,12 +230,7 @@ class Pipeline:
             return []
         hits: dict[int, list[str]] = {}
         for trade in trades:
-            record = await self._store.get_signal(trade.signal_id) if trade.signal_id else None
-            # The values the signal wrote, and the ones the trade really has (a default may have replaced them).
-            their_tps = {trade.take_profit, *(record.signal.take_profits if record else ())}
-            their_sls = {trade.stop_loss}
-            if record and record.signal.stop_loss is not None:
-                their_sls.add(record.signal.stop_loss)
+            their_tps, their_sls = await self._levels_of(trade)
             found = [f"the TP {plain(tp)}" for tp in take_profits if tp in their_tps]
             if stop_loss is not None and stop_loss in their_sls:
                 found.append(f"the SL {plain(stop_loss)}")
@@ -247,6 +242,28 @@ class Pipeline:
         chosen = [trade for trade in trades if len(hits.get(trade.id, ())) == most]
         return _group(chosen, {trade.id: "it repeats " + " and ".join(hits[trade.id])
                                for trade in chosen})
+
+    async def _levels_of(self, trade: Trade) -> tuple[set[Decimal | None], set[Decimal | None]]:
+        """The TPs and the SLs of a trade: the ones its signal wrote, and the ones it really has
+        (a default may have replaced them)."""
+        record = await self._store.get_signal(trade.signal_id) if trade.signal_id else None
+        tps = {trade.take_profit, *(record.signal.take_profits if record else ())}
+        sls = {trade.stop_loss}
+        if record and record.signal.stop_loss is not None:
+            sls.add(record.signal.stop_loss)
+        return tps, sls
+
+    async def _repeats_an_open_trade(self, signal: Signal) -> bool:
+        """True for a signal read from a bare coin name ("Jct ... Tp 0.6 Sl 0.00172") that repeats the
+        TP and the SL of an open trade of that pair: a post about that trade, not a new call."""
+        if not (signal.pair_inferred and signal.direction_inferred):   # only the coin-name rule sets both
+            return False
+        for trade in await self._store.active_trades():
+            if trade.pair == signal.pair:
+                tps, sls = await self._levels_of(trade)
+                if signal.stop_loss in sls and any(tp in tps for tp in signal.take_profits):
+                    return True
+        return False
 
     # ----------------------------------------------------------------------
     # Edited posts
@@ -269,7 +286,7 @@ class Pipeline:
         record = await self._store.find_signal(post.channel_id, post.message_id)
         result = parse_post(post.text, self._market.symbols or None)
         if record is None:
-            if result.signal is None:
+            if result.signal is None or await self._repeats_an_open_trade(result.signal):
                 return IGNORED
             log.info("Post %d became a signal through an edit", post.message_id)
             return await self._signal(post, result.signal, post.edited_at or self._now())

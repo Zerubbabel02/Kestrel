@@ -14,13 +14,17 @@ How a post is read:
 A post is a signal when it has both a pair and a direction. Everything else
 is optional and stays None when the post does not state it.
 
-Two gaps are filled in from the rest of the post. The signal is then flagged,
+Three gaps are filled in from the rest of the post. The signal is then flagged,
 so its card says so and it never auto-executes:
 
 * No direction word, but a pair on its own line with a TP and an SL below it.
   TP above SL means long, below means short (`direction_inferred`).
 * A direction with no pair near it, in a post that names exactly one pair.
   That pair is used (`pair_inferred`).
+* Neither a direction word nor a pair written out, but a line that starts
+  with a coin on the exchange's list, with a TP and an SL below it. The pair
+  comes from the coin and the direction from TP and SL (both flags). Posts
+  that say hit, profit or closed are results, not calls, and stay ignored.
 
 A direction that comes from the word "sell" is marked too
 (`direction_from_sell`). With no TP and no SL such a post may mean "close
@@ -444,14 +448,16 @@ def _signal_at(
     )
 
 
-def _signal_from_levels(lines: list[str], blocks: list[int]) -> Signal | None:
+def _signal_from_levels(
+    lines: list[str], blocks: list[int], pair_lines: list[tuple[int, str]], pair_inferred: bool = False
+) -> Signal | None:
     """For a post with no direction word: work the direction out from TP and SL.
 
-    Needs a pair on a line of its own with a TP and an SL below it. A take
-    profit above the stop loss can only be a long, and one below it a short.
+    `pair_lines` are the (line number, pair) the values may belong to. A TP
+    and an SL must sit below one of them. A take profit above the stop loss
+    can only be a long, and one below it a short.
     """
-    pair_lines = [i for i, line in enumerate(lines) if line and _is_pair_only(line)]
-    for i in reversed(pair_lines):   # try the pair line closest above the values first
+    for i, pair in reversed(pair_lines):   # try the pair line closest above the values first
         fields = _read_fields(lines, blocks, start=i)
         take_profits, stop_loss = fields["take_profits"], fields["stop_loss"]
         if not take_profits or stop_loss is None:
@@ -470,8 +476,29 @@ def _signal_from_levels(lines: list[str], blocks: list[int]) -> Signal | None:
         if entry is not None and not low < entry < high:
             continue
 
-        return Signal(pair=_pair_in(lines[i]), direction=direction, direction_inferred=True, **fields)
+        return Signal(pair=pair, direction=direction, direction_inferred=True, pair_inferred=pair_inferred,
+                      **fields)
     return None
+
+
+# Words of a post about a call's result ("Tp hit", "check out your profit"), not a new call.
+_RESULT_WORD = re.compile(r"(?<![a-z])(?:hits?|profits?|close|closed|closing)(?![a-z])")
+
+
+def _coin_lines(lines: list[str], blocks: list[int], known_symbols: Collection[str]) -> list[tuple[int, str]]:
+    """Each (line number, pair) where a line starts with a coin on the exchange's list ("Jct is showing...")
+    and a TP and an SL follow it in the same block. A bare word is weak evidence: the values must be right there.
+    """
+    found = []
+    for i, line in enumerate(lines):
+        words = _WORD.findall(line)
+        if not words or not (pair := _bare_coin(words[0], known_symbols)):
+            continue
+        end = next((j for j in range(i, len(lines)) if blocks[j] != blocks[i]), len(lines))
+        fields = _read_fields(lines[:end], blocks[:end], start=i)
+        if fields["take_profits"] and fields["stop_loss"] is not None:
+            found.append((i, pair))
+    return found
 
 
 # --------------------------------------------------------------------------
@@ -512,8 +539,18 @@ def parse_post(text: str | None, known_symbols: Collection[str] | None = None) -
         return ParseResult(None, "direction found, but no trading pair near it")
 
     # 3. No direction word: a pair with a TP and an SL still gives the direction.
-    if signal := _signal_from_levels(lines, blocks):
+    pair_lines = [(i, _pair_in(line)) for i, line in enumerate(lines) if line and _is_pair_only(line)]
+    if signal := _signal_from_levels(lines, blocks, pair_lines):
         return ParseResult(signal)
+
+    # 4. No direction word and no pair written out, as in "Jct is showing a
+    #    powerful demand / Tp 0.6 / Sl 0.001720": a line that starts with a coin
+    #    Bitunix lists, with a TP and an SL below it. Both parts are inferred.
+    #    Posts about a result ("hit", "profit", "closed") are left alone.
+    if known_symbols is not None and not _pairs_named(lines) and not _RESULT_WORD.search("\n".join(lines)):
+        coin_lines = _coin_lines(lines, blocks, known_symbols)
+        if signal := _signal_from_levels(lines, blocks, coin_lines, pair_inferred=True):
+            return ParseResult(signal)
     return ParseResult(None, "no direction (long/short/buy/sell)")
 
 
