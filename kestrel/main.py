@@ -14,6 +14,9 @@ Commands so far (Milestones 1 to 7):
     plan [FILE]    Read a post and show the trade the bot would plan for it,
                    at live Bitunix prices. Places nothing.
     backup [FILE]  Make a safe copy of the database, also while the bot runs.
+    bitunix        Check the Bitunix API key with signed reads: balance,
+                   position mode, open positions. Places nothing, and does
+                   not touch Telegram, so it is safe while the bot runs.
 
 `run` ends with exit code 2 (FIX_FIRST) when .env needs fixing, and 1 when
 Telegram could not be reached. The server's systemd service restarts the bot
@@ -28,6 +31,7 @@ import asyncio
 import logging
 import sqlite3
 import sys
+import time
 from datetime import datetime
 from getpass import getpass
 from decimal import Decimal, InvalidOperation
@@ -41,6 +45,7 @@ from telethon import errors as telegram_errors
 
 from . import config
 from .bot import ControlBot
+from .brokers.bitunix import BitunixClient, BitunixError, LiveBroker
 from .brokers.paper import PaperBroker
 from .config import ConfigError, Secrets, load_secrets, setting_text
 from .ledger import Ledger
@@ -81,6 +86,13 @@ def open_market() -> Market:
 def open_telegram():
     """How the control bot reaches Telegram. None means the real Telegram; tests swap in a fake."""
     return None
+
+
+def open_bitunix(secrets: Secrets) -> BitunixClient | None:
+    """Signed access to Bitunix, when both keys are in .env. None without them. Tests swap in a fake."""
+    if secrets.missing("bitunix_api_key", "bitunix_secret_key"):
+        return None
+    return BitunixClient(secrets.bitunix_api_key, secrets.bitunix_secret_key)
 
 
 def open_listener_client(secrets: Secrets):
@@ -318,8 +330,14 @@ async def _listen_once_started(control: ControlBot, listener: Listener) -> None:
             pass
 
 
+async def _watch_once_started(control: ControlBot, live: LiveBroker) -> None:
+    """Start following the live trades once the control bot is up, so its report comes after the hello."""
+    await control.started.wait()
+    live.start()
+
+
 async def run_bot() -> int:
-    """Start the listener, the control bot, the paper broker and the ledger, and serve until stopped."""
+    """Start the listener, the control bot, the brokers and the ledger, and serve until stopped."""
     try:
         secrets = load_secrets()
         secrets.require("tg_bot_token", "owner_id")
@@ -332,8 +350,13 @@ async def run_bot() -> int:
         market = open_market()
         broker = PaperBroker(store, market)
         ledger = Ledger(store, market, broker)
+        # The live broker exists whenever the keys are in .env, so open live trades
+        # are watched even in paper mode. Real orders still need both switches.
+        bitunix = open_bitunix(secrets)
+        live = LiveBroker(store, market, bitunix) if bitunix is not None else None
         listener: Listener | None = None
         listening: asyncio.Task | None = None
+        watching: asyncio.Task | None = None
         try:
             try:
                 await market.start()
@@ -345,7 +368,8 @@ async def run_bot() -> int:
                 print("Starting anyway. The bot keeps trying.")
             control = ControlBot(
                 token=secrets.tg_bot_token, owner_id=secrets.owner_id,
-                store=store, market=market, broker=broker, session=open_telegram(),
+                store=store, market=market, broker=broker, live=live, live_enabled=secrets.live_enabled,
+                session=open_telegram(),
             )
             problem = listener_problem(secrets)
             if problem:
@@ -357,7 +381,14 @@ async def run_bot() -> int:
                 print("The listener will read the channel once the control bot is up.")
             broker.start()
             ledger.start()
+            if live is not None:
+                watching = asyncio.create_task(_watch_once_started(control, live), name="live-watch")
             print("Kestrel is running in paper mode. Press Ctrl+C to stop.")
+            if live is None:
+                print("Live trading: off, the Bitunix keys are not in .env.")
+            else:
+                print(f"Live trading: keys set, LIVE_ENABLED={setting_text(secrets.live_enabled)}. "
+                      "Live mode starts only with /live confirm in the bot.")
             await control.run()
             return 0
         except TokenValidationError:
@@ -375,8 +406,14 @@ async def run_bot() -> int:
             if listening is not None:
                 listening.cancel()
                 await asyncio.gather(listening, return_exceptions=True)
+            if watching is not None:
+                watching.cancel()
+                await asyncio.gather(watching, return_exceptions=True)
             await ledger.stop()
             await broker.stop()
+            if live is not None:
+                await live.stop()
+                await bitunix.close()
             await market.close()
 
 
@@ -473,6 +510,80 @@ def run_backup(file: str | None) -> int:
 
 
 # --------------------------------------------------------------------------
+# bitunix
+# --------------------------------------------------------------------------
+
+async def run_bitunix_check() -> int:
+    """Check the Bitunix key from this machine with signed reads. Places nothing; Telegram is not touched."""
+    print("Bitunix key check (reads only, places nothing)\n")
+    try:
+        secrets = load_secrets()
+    except ConfigError as error:
+        print(f"Problem in .env: {error}")
+        return 1
+    for name in ("BITUNIX_API_KEY", "BITUNIX_SECRET_KEY"):   # names only, never the values
+        print(f"  {name:<20} {'set' if not secrets.missing(name.lower()) else 'empty'}")
+    print(f"  {'LIVE_ENABLED':<20} {setting_text(secrets.live_enabled)}")
+    client = open_bitunix(secrets)
+    if client is None:
+        print("\nBoth keys are needed in .env. README.md, \"Live trading\", says how to make them.")
+        return 1
+
+    market = open_market()
+    try:
+        started = time.monotonic()
+        try:
+            await market.start()
+        except MarketError as error:
+            print("\nPublic API: " + unreachable(error))
+            return 1
+        print(f"\nPublic API: reachable, {len(market.symbols)} pairs listed "
+              f"({time.monotonic() - started:.2f} s)")
+
+        live = LiveBroker(None, market, client)
+        started = time.monotonic()
+        try:
+            wallet = await live.wallet()
+            seconds = time.monotonic() - started
+            positions = await live.bitunix_positions()
+        except BitunixError as error:
+            print(f"Signed request: refused or failed.\n  {error}")
+            if hint := _KEY_HINTS.get(error.code):
+                print(hint)
+            return 1
+        print(f"Signed request: the key works from here ({seconds:.2f} s)")
+        print(f"  Futures account  {usdt(wallet.available)} free, {usdt(wallet.frozen)} in orders, "
+              f"{usdt(wallet.margin)} in positions")
+        mode = {"ONE_WAY": "one-way", "HEDGE": "hedge"}.get(wallet.position_mode, wallet.position_mode or "unknown")
+        print(f"  Position mode    {mode}")
+        if positions:
+            for position in positions:
+                print(f"  Open position    {position.symbol} {position.side} {plain(position.qty)} "
+                      f"at {plain(position.entry)}")
+        else:
+            print("  Open positions   none")
+        if not secrets.live_enabled:
+            print("\nLIVE_ENABLED is false, so the bot cannot trade live yet. Set it to true in .env and restart "
+                  "the bot to allow /live confirm.")
+        else:
+            print("\nNext: send /live confirm to the bot. A restart always comes back in paper mode.")
+        return 0
+    finally:
+        await client.close()
+        await market.close()
+
+
+# What to do about the refusals a new key meets most often.
+_KEY_HINTS = {
+    403: "  Edit the key on Bitunix (API Management) and give it the Trade permission.",
+    10003: "  Fill in BITUNIX_API_KEY in .env.",
+    10004: "  On Bitunix (API Management), add this server's public IP address to the key's IP list.",
+    10007: "  Copy both keys into .env again: the secret key was probably cut short or has a space.",
+    10011: "  Check the server's clock: timedatectl status should say 'System clock synchronized: yes'.",
+}
+
+
+# --------------------------------------------------------------------------
 # check
 # --------------------------------------------------------------------------
 
@@ -489,6 +600,8 @@ async def run_check() -> int:
     for name, is_set in secrets.status().items():   # names only, never the values
         print(f"  {name:<20} {'set' if is_set else 'empty'}")
     print(f"  {'LIVE_ENABLED':<20} {setting_text(secrets.live_enabled)}")
+    if not secrets.missing("bitunix_api_key", "bitunix_secret_key"):
+        print("  Bitunix key: python -m kestrel bitunix checks it")
     needed = secrets.missing("tg_bot_token", "owner_id")
     print("  Control bot: " + (f"cannot start yet, needs {' and '.join(needed)}" if needed
                                else "has what it needs (python -m kestrel run)"))
@@ -561,6 +674,7 @@ def main(argv: list[str] | None = None) -> int:
     commands.add_parser("run", help="start the bot: listener, control bot, paper broker and ledger")
     commands.add_parser("login", help="log the listener's Telegram account in (once)")
     commands.add_parser("check", help="show what is set up")
+    commands.add_parser("bitunix", help="check the Bitunix API key with signed reads (places nothing)")
     backup = commands.add_parser("backup", help="make a safe copy of the database, also while the bot runs")
     backup.add_argument("file", nargs="?",
                         help="where to put the copy (default: backups/kestrel-<date>-<time>.db)")
@@ -586,6 +700,8 @@ def main(argv: list[str] | None = None) -> int:
         return asyncio.run(run_plan(args))
     if args.command == "backup":
         return run_backup(args.file)
+    if args.command == "bitunix":
+        return asyncio.run(run_bitunix_check())
 
     setup_logging()
     if args.command == "run":

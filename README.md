@@ -10,7 +10,9 @@ Full specification: [BUILD_BRIEF.md](BUILD_BRIEF.md)
 
 ## Status
 
-Milestones 1 to 5 are built. The listener reads the signal channel and every signal becomes a card in your control bot. You edit it, approve it, and the paper broker trades it at live Bitunix prices. Every channel signal is also traded in the baseline book, to measure the provider. Night auto mode can place a channel signal by itself inside the night window, but it is **off** until you switch it on. Nothing in the code can place a real order.
+Milestones 1 to 7 are built. The listener reads the signal channel and every signal becomes a card in your control bot. You edit it, approve it, and the paper broker trades it at live Bitunix prices. Every channel signal is also traded in the baseline book, to measure the provider. Night auto mode can place a channel signal by itself inside the night window, but it is **off** until you switch it on.
+
+Milestone 6 adds the live broker: real orders on Bitunix, with the TP and SL on the exchange. It stays **off** until both switches are on: `LIVE_ENABLED=true` in `.env` and `/live confirm` in the bot. A restart always comes back in paper mode. "Live trading" below explains it all, and the first real test trade.
 
 Milestone 7 adds what is needed to run the bot on a Linux server: a systemd service, a setup script and an update script. [DEPLOY.md](DEPLOY.md) walks through the move to an AWS server, from the AWS console to the first start.
 
@@ -23,7 +25,7 @@ The UI redesign (step 1) gives the bot a new look: cards are pictures with the k
 | 3 | Control bot | Done |
 | 4 | Listener | Done |
 | 5 | Night auto mode | Done |
-| 6 | Live broker (only when the owner asks) | Next, when asked |
+| 6 | Live broker | Built; off by default; the first real test trade is still to do ("Live trading") |
 | 7 | Deployment | Done: running on the AWS server since 15 Nov 2026 ([DEPLOY.md](DEPLOY.md)) |
 
 ## Setup
@@ -54,7 +56,7 @@ You need Python 3.11 or newer. All commands are run from the project folder.
    .venv\Scripts\python -m pytest
    ```
 
-The tests need no `.env` file, no Telegram account and no internet connection. The `plan` and `check` commands need the internet, because they ask Bitunix for prices. `run` needs a `.env` file: the control bot needs the two values from the next section, and reading the channel needs the three values and the login of "Setting up the listener". No Bitunix key is needed for anything yet.
+The tests need no `.env` file, no Telegram account and no internet connection. The `plan` and `check` commands need the internet, because they ask Bitunix for prices. `run` needs a `.env` file: the control bot needs the two values from the next section, and reading the channel needs the three values and the login of "Setting up the listener". No Bitunix key is needed, except for live trading.
 
 ## Setting up the control bot
 
@@ -189,6 +191,14 @@ The word after each value says where it came from: `signal`, `default`, `edited`
 | `--at "..." --late` | Plans at the live price, as if the post from that time were only found now. This shows the slippage guard and the "call is over" refusal at work. |
 | `--price 0.00263` | Plans at a price you choose. |
 | `--amount 20` | Uses this amount in USDT instead of `DEFAULT_AMOUNT_USDT`. |
+
+**Check the Bitunix key**, once it is in `.env` (live trading only). It makes signed reads, places nothing and does not touch Telegram, so it is safe while the bot runs:
+
+```powershell
+.venv\Scripts\python -m kestrel bitunix
+```
+
+"Live trading" below explains what it prints.
 
 **Check the setup.** Shows which `.env` values are filled in (names only, never the values), whether the control bot has what it needs, whether the listener is logged in and has joined the channel, creates the database, lists every setting, reports any clash between settings, and says whether Bitunix can be reached:
 
@@ -366,20 +376,111 @@ Send `/trade` followed by the trade, or a photo with the trade as its caption:
 | Command | What it does |
 |---|---|
 | `/start` | The home screen: a welcome picture, your desk, the list of commands, and buttons for the common ones. |
-| `/status` | A picture of the balance and the results, and the details: pause switch, auto mode (its window, auto trades tonight, cards counting down), whether the channel is being read, open positions, waiting cards, free balance, today's result. |
+| `/status` | A picture of the balance and the results, and the details: pause switch, auto mode (its window, auto trades tonight, cards counting down), whether the channel is being read, open positions, waiting cards, free balance, today's result. In live mode the balance is the Bitunix futures account's, and the details add what positions and orders hold. |
 | `/card <pair>` | A share card of the latest closed trade on that pair, with or without the USDT amount. `/card` alone takes the latest closed trade of all. |
-| `/positions` | Open positions and waiting limit orders, with the result so far. |
+| `/positions` | Open positions and waiting limit orders, with the result so far. Live trades are marked `LIVE`, also in paper mode. |
 | `/trade <text>` | Makes a card for a trade of your own. |
-| `/close <pair>` | Closes the position on that pair at the market price, or cancels its waiting limit order. Works while paused. |
+| `/close <pair>` | Closes the position on that pair at the market price, or cancels its waiting limit order. Works while paused, and on a live trade in paper mode. |
 | `/stats` | Wins, losses, win rate, average win and loss, total after fees, and expectancy. Your trades and the baseline book are shown apart, each led by its number of closed trades. |
 | `/export` | Sends two CSV files: every signal and every trade. The `signal_id` column links them. The signals file also has the price at the time of each post, what the baseline book did with it, and the best and worst price in the 24 and 72 hours after it. In the trades file, `auto` says which trades night auto mode placed. |
 | `/settings` | Lists every setting. Changed ones are marked `*`. |
 | `/set <KEY> <value>` | Changes a setting. `/set KEY` alone explains that setting. |
 | `/pause`, `/resume` | The kill switch. While paused, nothing executes. |
 | `/auto on`, `/auto off` | Night auto mode. `/auto on` lists the settings it will use. `/auto off` stops every countdown. `/auto` alone says whether it is on. |
-| `/paper` | Paper mode. It is the only mode there is so far. |
-| `/live confirm` | Answers that live trading is not built yet (Milestone 6). The mode stays `paper`. |
+| `/paper` | Back to paper mode. Live trades that are open stay on Bitunix and are still watched. |
+| `/live confirm` | Live mode: Approve places real orders on Bitunix. Needs `LIVE_ENABLED=true` and the Bitunix keys in `.env`, and checks the key first. `/live` alone says what it needs. |
 | `/cancel` | Drops the question the bot is asking. |
+
+## Live trading
+
+Live mode sends **real orders** to Bitunix USDT perpetual futures, with real money. Bitunix has no test environment: every order the live broker sends is real. Live mode stays off until both switches are on:
+
+1. `LIVE_ENABLED=true` in `.env`, and
+2. `/live confirm` in the bot, after every start of the bot. **A restart always comes back in paper mode**, and the hello message says so.
+
+### Making the API key
+
+On bitunix.com, logged in: the profile icon → **API** (API Management) → **Create API**.
+
+- **Purpose:** Trading API. Not Copy Trading, and not "Bind third-party app".
+- **Permission:** Trade. The bot also reads the balance and the positions. If the form has separate boxes, tick only reading and futures trading. **Never tick withdrawal or transfer.**
+- **IP address:** the server's, `13.53.243.178`, and no other. The key then works from the server only, not even from the laptop. If the server's address ever changes, see DEPLOY.md, "Live trading on the server".
+- Confirm with the code Bitunix e-mails you. Bitunix shows the secret key **once**: paste both keys straight into the server's `.env` (DEPLOY.md shows how). Never put them in a chat, an e-mail or the laptop's `.env`.
+
+### Checking the key
+
+On the server:
+
+```bash
+cd ~/Kestrel && .venv/bin/python -m kestrel bitunix
+```
+
+```
+Bitunix key check (reads only, places nothing)
+
+  BITUNIX_API_KEY      set
+  BITUNIX_SECRET_KEY   set
+  LIVE_ENABLED         false
+
+Public API: reachable, 604 pairs listed (0.41 s)
+Signed request: the key works from here (0.38 s)
+  Futures account  5 USDT free, 0 USDT in orders, 0 USDT in positions
+  Position mode    one-way
+  Open positions   none
+```
+
+It never prints the keys, places nothing, and does not touch Telegram, so it is safe while the bot runs. When Bitunix refuses, the line says why:
+
+| Code | Meaning |
+|---|---|
+| 10004 | The IP address on the key is not this server's. |
+| 10007 | The signature was refused: a key was copied wrong (cut short, or with a space). |
+| 403 | The key lacks the Trade permission. |
+| 10011 | The server's clock is more than a minute off. |
+
+### Switching on and off
+
+Set `LIVE_ENABLED=true` in `.env`, restart the bot, and send `/live confirm`. The bot first checks the key with a signed read, then answers with the free balance on Bitunix, the position mode, the amount per trade, and whether night auto mode is on. **With auto mode on, a night card that counts down places a real order.** Every card now carries the `LIVE` badge.
+
+`/paper` switches back. Either switch stops every countdown, so a night card never places a real order it started counting for on paper, or the other way round. Every waiting card is drawn again with its new badge.
+
+### What Approve does in live mode
+
+1. It refuses if Bitunix already holds a position on that pair that Kestrel did not open.
+2. It sets the pair to isolated margin and the plan's leverage, when they are not set so already.
+3. It reads the position mode (one-way or hedge).
+4. It saves the trade, then sends the order with its TP and SL attached: a market order for a market entry, a limit order for a price you typed. The order carries a clientId made from the signal and the trade. If Bitunix's answer is lost, the bot asks for the order by that clientId; it never sends it twice.
+5. As soon as anything has filled, it checks that Bitunix holds the stop loss (and the TP). A missing one is placed on the position. If that fails too, you get a 🚨 message and the position is closed at market (`SL_FAIL_ACTION=close`).
+6. The card turns into the open trade, as in paper mode.
+
+The stop loss triggers on Bitunix's mark price, which is also what liquidation follows; the take profit triggers on the last price, like the chart.
+
+### After the order
+
+While a live trade runs, the bot looks at it on Bitunix every 5 seconds:
+
+- **A limit order that fills** is reported under the card. One that runs out of time (`LIMIT_TTL_MIN`) is cancelled. If part of it had filled, that part stays open, and its stop loss covers exactly that part: it is checked as soon as anything fills, and again whenever more fills.
+- **A position that closes** on Bitunix (TP, SL, liquidation, or by hand in the app) gets its result picture. The numbers are Bitunix's own: fill and close price, both fees, and the funding.
+- **✋ Close now** and `/close` close at market (Bitunix's flash close). ✋ Cancel order on a waiting order cancels it; a part that had filled stays open with its TP and SL.
+- **A position Kestrel did not open** is reported once and left alone.
+- `/status` shows Bitunix's futures balance, and what positions and orders hold of it.
+
+**After a restart** the bot is in paper mode, but it still looks after the live trades: the first look checks every one of them against Bitunix, stop loss included, and reports `🔎 Live trades checked against Bitunix`. A trade that closed while the bot was off is reported then. `/positions` lists live trades with a `LIVE` mark, and ✋ Close now and `/close` work on them in paper mode too. New live orders wait for `/live confirm`.
+
+### The first test trade
+
+The smallest real trade: **2 XRP**, about 1.9 USDT of position (XRPUSDT's minimum on Bitunix).
+
+1. In the Bitunix app, move about 5 USDT into the **futures** account.
+2. Keep night auto mode off (`/auto off`).
+3. On the server, run `python -m kestrel bitunix` (above) until it says the key works.
+4. Set `LIVE_ENABLED=true` in `.env`, restart the bot, and send `/live confirm`.
+5. Send `/trade XRP long entry cmp lev 2 amt 1`. The card should show **Size 1 USDT** and a position of about 1.9 USDT (2 to 2.1 XRP). Approve only then.
+6. The card turns into the open trade. In the Bitunix app, check that the XRP position shows a TP and an SL.
+7. Tap **✋ Close now**, then **✅ Yes, close it**. The result follows.
+8. Send `/paper`.
+
+It costs about 0.002 USDT in fees, plus what the price does while the trade is open (at 2x on 1.9 USDT, a 1% move is about 0.02 USDT). If Bitunix refuses the order, nothing is placed and the pop-up says why.
 
 ## Layout
 
@@ -398,12 +499,13 @@ Send `/trade` followed by the trade, or a photo with the trade as its caption:
 | [kestrel/assets/](kestrel/assets/) | The kestrel cartoons (`art/`, JPEG) and the two fonts with their licences (`fonts/`, Space Grotesk and Inter, both under the SIL Open Font License). |
 | [kestrel/stats.py](kestrel/stats.py) | The numbers behind `/stats` and the CSV files behind `/export`. |
 | [kestrel/brokers/paper.py](kestrel/brokers/paper.py) | The paper broker: simulated trades at live prices. |
-| [kestrel/brokers/base.py](kestrel/brokers/base.py) | What every broker can do. The live broker will follow the same interface. |
+| [kestrel/brokers/bitunix.py](kestrel/brokers/bitunix.py) | The live broker: signed requests to Bitunix, real orders with TP and SL, the stop loss check, and the watcher that follows live trades. |
+| [kestrel/brokers/base.py](kestrel/brokers/base.py) | What every broker can do. Both brokers follow it. |
 | [kestrel/models.py](kestrel/models.py) | The data shapes: `Signal`, `TradePlan`, `Trade`, `Card` and the smaller ones. |
 | [kestrel/config.py](kestrel/config.py) | Loads secrets from `.env`. Lists every runtime setting with its default and its validation. |
 | [kestrel/store.py](kestrel/store.py) | SQLite storage: settings, signals, trades, cards, bookkeeping, event log. |
-| [kestrel/main.py](kestrel/main.py) | The `run`, `login`, `check`, `parse`, `plan` and `backup` commands, and logging. |
-| [tests/](tests/) | Tests for all of the above. Telegram and Bitunix are played by fakes: the control bot's side and Bitunix in [tests/conftest.py](tests/conftest.py), the listener's side in [tests/test_listener.py](tests/test_listener.py). |
+| [kestrel/main.py](kestrel/main.py) | The `run`, `login`, `check`, `bitunix`, `parse`, `plan` and `backup` commands, and logging. |
+| [tests/](tests/) | Tests for all of the above. Telegram and Bitunix are played by fakes: the control bot's side, Bitunix's public data and a Bitunix futures account (which checks every signature) in [tests/conftest.py](tests/conftest.py), the listener's side in [tests/test_listener.py](tests/test_listener.py). |
 | [tests/samples/real/](tests/samples/real/) | Real posts from the channel, one per file. |
 | [tests/fixtures/bitunix/](tests/fixtures/bitunix/) | Real Bitunix answers recorded on 2026-11-14, so the tests need no network. |
 | [.env.example](.env.example) | Template for the secrets file. |
@@ -411,7 +513,7 @@ Send `/trade` followed by the trade, or a photo with the trade as its caption:
 
 `cards.py` and `stats.py` are not in the brief's module table. They were split out of `bot.py` to keep it readable. For the same reason, `pipeline.py` and `ledger.py` hold what the brief puts under the listener and paper mode: `listener.py` only deals with Telegram.
 
-Still to come: `brokers/bitunix.py`, in Milestone 6. `auto.py` decides which cards may count down and runs the timers; placing the order is in `bot.py` (`fire_due`), next to Approve, Reject and expiry.
+`auto.py` decides which cards may count down and runs the timers; placing the order is in `bot.py` (`fire_due`), next to Approve, Reject and expiry.
 
 ## How the parser reads a post
 
@@ -562,6 +664,16 @@ Night auto mode:
 - `DAILY_LOSS_LIMIT_USDT` counts the losses of all your trades since midnight in `TIMEZONE`, the ones you approved too, not only the auto trades.
 - The window is checked when the card arrives, not when it fires: a card that arrives at 06:59 fires after 07:00.
 
+Live broker:
+
+- The tests play Bitunix with a fake built from its API docs. The first test trade is the first contact with Bitunix's real signed answers; a field Bitunix names differently from its docs would show there.
+- How a live trade ended is read from its close price, because Bitunix does not say: a close by hand in the app near the TP or the SL counts as the TP or the SL.
+- A position the bot closed because its stop loss could not be placed shows as "closed by you". The 🚨 message says what really happened.
+- `MAX_HOLD_HOURS` applies to paper trades only. A live trade stays open until its TP, its SL, or you.
+- Live trades are followed every 5 seconds with ordinary requests, not a WebSocket stream. Their TP and SL are on Bitunix, so nothing waits for the bot.
+- The daily loss limit and `/stats` count the trades of the mode the bot is in. The baseline book always trades on paper.
+- If the server's address changes, the key stops working until its IP is updated on Bitunix (DEPLOY.md).
+
 Listener:
 
 - On the very first run the bot starts from the newest post. The channel's history is not traded in the baseline book.
@@ -577,5 +689,6 @@ Listener:
 - The listener only reads the channel. It never sends, joins, reacts or forwards. The tests play Telegram with a client that has only reading methods, so any other call would fail them.
 - The control bot answers only `OWNER_ID`, and only in the private chat.
 - Nothing executes without a tap on Approve, and Approve runs every guard again first. The one exception is night auto mode. It is off until you send `/auto on`, works only inside the night window and only for channel signals that nothing holds back, and runs every guard (plus its own two) at the moment it fires.
-- Live trading stays off until two separate switches are turned on.
-- Nothing built so far can place a real order. The paper broker only writes to the local database.
+- Live trading stays off until two separate switches are turned on: `LIVE_ENABLED=true` in `.env`, and `/live confirm` in the bot. A restart always comes back in paper mode. The paper broker only writes to the local database.
+- The Bitunix key has the Trade permission only (no withdrawals), is locked to the server's IP address, and lives in the server's `.env` only. It is never logged or shown: `python -m kestrel bitunix` prints only whether it is set.
+- A live position never stays without a stop loss on Bitunix: the bot checks after every fill and after every restart, places a missing one, and closes the position if it cannot (`SL_FAIL_ACTION=close`).

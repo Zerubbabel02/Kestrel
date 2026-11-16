@@ -1,8 +1,7 @@
 """What every broker can do. The rest of the bot talks only to this.
 
-The paper broker and (later) the live Bitunix broker both provide these
-methods, so the card, the guards and auto mode never need to know which one
-is active.
+The paper broker and the live Bitunix broker both provide these methods, so
+the card, the guards and auto mode never need to know which one is active.
 """
 
 from __future__ import annotations

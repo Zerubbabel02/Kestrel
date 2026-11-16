@@ -57,6 +57,7 @@ from aiogram.types import (
 
 from .auto import Timers, held_note, hold_reasons, in_window, window_opened, window_text
 from .brokers.base import Broker, BrokerError
+from .brokers.bitunix import LiveBroker
 from .cards import (
     CAPTION_LIMIT,
     FIELDS,
@@ -113,7 +114,7 @@ from .models import (
 )
 from .parser import normalize_pair, parse_post, stated_parts
 from .picture import Gallery, Picture, WelcomePicture, render
-from .risk import Assessment, assess, check_settings, day_start, load_account
+from .risk import Assessment, assess, check_settings, day_start, load_account, loss_today
 from .stats import signals_csv, stats_text, summarise, trades_csv
 from .store import Store, utcnow
 
@@ -134,6 +135,8 @@ STOPPED_BY_EDIT = "🌙 The channel edited this post, so the card will not auto-
 STOPPED_BY_RESTART = ("🌙 The bot restarted while this card was counting down, so it will not auto-execute. "
                       "It waits for your answer.")
 STOPPED_BY_SWITCH = "🌙 Auto mode was switched off, so this card will not auto-execute. It waits for your answer."
+STOPPED_BY_MODE = ("🌙 The mode changed between paper and live, so this card will not auto-execute. "
+                   "It waits for your answer.")
 STOPPED_BY_LOSS = ("🌙 Auto mode switched itself off (DAILY_LOSS_LIMIT_USDT), so this card will not "
                    "auto-execute. It waits for your answer.")
 # What the Why ✱ pop-up adds when the tap stopped a countdown.
@@ -236,6 +239,19 @@ def _clip(text: str, limit: int = ALERT_LIMIT) -> str:
     return text if len(text) <= limit else text[: limit - 1].rstrip() + "…"
 
 
+def _closed_word(before: Trade, done: Trade) -> str:
+    """What a close or cancel did, in a few words: closed, cancelled, or not confirmed by Bitunix yet."""
+    if done.status is TradeStatus.CANCELLED:
+        return "Cancelled."
+    if done.status is TradeStatus.CLOSED:
+        return "Closed."
+    if before.status is TradeStatus.PENDING and done.status is TradeStatus.OPEN:
+        return "The rest of the order is cancelled. The part that filled stays open, with its TP and SL."
+    if done.status is TradeStatus.PENDING:
+        return "Bitunix has not confirmed the cancel yet. Kestrel keeps trying, and tells you."
+    return "Sent to Bitunix. The result follows as soon as Bitunix confirms the close."
+
+
 def _card_event(card: Card) -> str:
     """Which art a card gets: the night watch for a card that came in at night with auto mode on.
 
@@ -258,6 +274,8 @@ class ControlBot:
         store: Store,
         market,
         broker: Broker,
+        live: LiveBroker | None = None,
+        live_enabled: bool = False,
         session: BaseSession | None = None,
         clock: Callable[[], datetime] = utcnow,
         renderer: Callable[[Picture, Path], bytes] = render,
@@ -270,7 +288,13 @@ class ControlBot:
         self.dispatcher = Dispatcher()
         self.store = store
         self.market = market
-        self.broker = broker
+        self.paper = broker
+        # The live broker exists whenever the Bitunix keys are in .env, so open
+        # live trades are always watched and can be closed. New live orders need
+        # both switches: LIVE_ENABLED in .env and /live confirm in this run.
+        self.live = live
+        self.live_enabled = live_enabled
+        self._live_on = False              # only /live confirm sets it: a restart always comes back in paper
         self.channel_name = ""             # shown on channel cards; the listener fills it in
         self.channel_username = ""         # for links to the posts; empty for a private channel
         self.channel_status = ""           # for /status, e.g. "watching"; the listener keeps it up to date
@@ -287,7 +311,19 @@ class ControlBot:
         self._sweeper: asyncio.Task | None = None
         self._timers = Timers()            # the countdowns of night cards
         broker.listeners.append(self.on_trade)
+        if live is not None:
+            live.listeners.append(self.on_trade)
+            live.alerts.append(self._broker_alert)
         self._register()
+
+    @property
+    def broker(self) -> Broker:
+        """The broker new trades go to: the live one only after /live confirm, else the paper one."""
+        return self.live if self._live_on and self.live is not None else self.paper
+
+    def _broker_for(self, trade: Trade) -> Broker | None:
+        """The broker that holds this trade, whatever the mode is now. None for a live trade without keys."""
+        return self.live if trade.mode == "live" else self.paper
 
     def _register(self) -> None:
         """Say which method handles which message. Only the owner's private chat gets through."""
@@ -351,7 +387,14 @@ class ControlBot:
             stopped = await self._stop_countdowns(STOPPED_BY_RESTART)
         self._sweeper = asyncio.create_task(self._sweep(), name="card-expiry")
 
+        # A restart always comes back in paper mode. Live needs /live confirm again.
+        was_live = self.store.settings["MODE"] == "live"
+        self._live_on = False
+        if was_live:
+            await self.store.set_setting("MODE", "paper")
+            await self.store.log_event("mode", "Restarted in paper mode; live mode was on before")
         positions = await self.broker.positions()
+        live_open = await self.store.active_trades(mode="live", book=Book.OWNER)
         waiting = await self.store.waiting_cards()
         settings = self.store.settings
         night = f"auto on, {window_text(settings)}" if settings["AUTO_ENABLED"] else "auto off"
@@ -362,6 +405,17 @@ class ControlBot:
                    ("Night", night)]),
             "Anything you sent while it was off was not acted on.",
         ]
+        if was_live:
+            lines.append("🔴 Live mode was on before the restart. Kestrel is back in <b>paper mode</b>: no real "
+                         "orders. Send /live confirm to trade live again.")
+        if live_open and self.live is not None:
+            lines.append(f"📡 {len(live_open)} live trade(s) are still running on Bitunix, with their TP and SL "
+                         "there. Kestrel checks them against Bitunix now and keeps watching them. ✋ Close now "
+                         "and /close still work.")
+        elif live_open:
+            lines.append(f"⚠️ {len(live_open)} live trade(s) are running on Bitunix, but BITUNIX_API_KEY and "
+                         "BITUNIX_SECRET_KEY are not in .env, so Kestrel cannot watch them. Their TP and SL are "
+                         "on Bitunix. Put the keys back, or look after them in the Bitunix app.")
         if stopped:
             lines.append(f"🌙 {stopped} night card(s) were counting down when the bot stopped. "
                          "They will not auto-execute; they wait for Approve.")
@@ -409,6 +463,13 @@ class ControlBot:
     async def say(self, text: str, **options) -> Message:
         """Send the owner a message. The bot never writes to anyone else."""
         return await self.bot.send_message(self._owner, text, **options)
+
+    async def _broker_alert(self, text: str) -> None:
+        """Something the live broker needs the owner to see now (a missing stop loss, a stray position)."""
+        try:
+            await self.say(text)
+        except AiogramError as error:
+            log.error("Could not send the owner a live broker alert (%s): %s", error, text)
 
     async def _send(self, text: str, buttons: list[list[Button]] | None = None,
                     reply_to: int | None = None) -> Message:
@@ -982,12 +1043,12 @@ class ControlBot:
         if not settings["AUTO_ENABLED"]:
             return
         await self.store.set_setting("AUTO_ENABLED", "false")
-        account = await load_account(self.broker, self.store, now=self._now())
+        lost = await loss_today(self.store, self.broker.mode, self._now())
         await self.store.log_event("auto_off", "Auto mode switched off: DAILY_LOSS_LIMIT_USDT reached",
-                                   data={"loss_today": str(account.loss_today)})
-        log.warning("Auto mode switched off: today's loss %s reached DAILY_LOSS_LIMIT_USDT", account.loss_today)
+                                   data={"loss_today": str(lost)})
+        log.warning("Auto mode switched off: today's loss %s reached DAILY_LOSS_LIMIT_USDT", lost)
         stopped = await self._stop_countdowns(STOPPED_BY_LOSS)
-        lines = [f"🌙 <b>Auto mode switched itself off.</b> Today's loss is {usdt(account.loss_today)}, and "
+        lines = [f"🌙 <b>Auto mode switched itself off.</b> Today's loss is {usdt(lost)}, and "
                  f"DAILY_LOSS_LIMIT_USDT is {plain(settings['DAILY_LOSS_LIMIT_USDT'])} USDT.",
                  "Every card now waits for Approve. Send /auto on to turn auto mode back on."]
         if stopped:
@@ -1082,8 +1143,10 @@ class ControlBot:
         """
         if trade.book is not Book.OWNER:
             return
+        # The paper broker also reports the market order it has just placed (it opened the moment it was
+        # made); `_approve` draws that one. The live broker never reports its own placing.
         if trade.status is TradeStatus.PENDING or (
-                trade.status is TradeStatus.OPEN and trade.opened_at == trade.created_at):
+                trade.mode == "paper" and trade.status is TradeStatus.OPEN and trade.opened_at == trade.created_at):
             return
         try:
             await self._report(trade)
@@ -1104,14 +1167,25 @@ class ControlBot:
                                          base=await self._base(trade.pair),
                                          fee_rate=self.store.settings["PAPER_TAKER_FEE"]))
         name = f"{pair_name(trade.pair)} {trade.direction.value}"
-        if trade.status is TradeStatus.OPEN:
-            await self.reply_to_card(card, f"✅ <b>Limit order filled</b> at {plain(trade.fill_price)}: {name} is "
+        kind = "Limit order" if trade.entry_kind is EntryKind.PRICE else "Order"
+        if trade.status is TradeStatus.OPEN and trade.quantity < trade.planned_quantity:
+            # The rest was cancelled (its time ran out, or the owner cancelled it). What filled stays open.
+            await self.reply_to_card(card, f"🟡 <b>{kind} filled in part</b>: {plain(trade.quantity)} of "
+                                           f"{plain(trade.planned_quantity)} at {plain(trade.fill_price)}. The rest "
+                                           f"is cancelled. {name} is open for the part that filled, and its TP and "
+                                           "SL cover exactly that part.")
+        elif trade.status is TradeStatus.OPEN:
+            await self.reply_to_card(card, f"✅ <b>{kind} filled</b> at {plain(trade.fill_price)}: {name} is "
                                            "open. The TP and SL are in place.")
         elif trade.status is TradeStatus.CANCELLED:
             ran_out = trade.expires_at is not None and trade.closed_at >= trade.expires_at
-            why = (f"the price did not reach {plain(trade.limit_price)} within LIMIT_TTL_MIN" if ran_out
-                   else "you cancelled it before it filled")
-            await self.reply_to_card(card, f"⚪ The {name} limit order is cancelled: {why}. Nothing was traded.")
+            if trade.limit_price is None:
+                why = "it did not fill"
+            elif ran_out:
+                why = f"the price did not reach {plain(trade.limit_price)} within LIMIT_TTL_MIN"
+            else:
+                why = "you cancelled it before it filled"
+            await self.reply_to_card(card, f"⚪ The {name} {kind.lower()} is cancelled: {why}. Nothing was traded.")
         elif trade.status is TradeStatus.CLOSED:
             manual = record is not None and record.source == "manual"
             await self._send_picture(result_picture(trade, self._timezone, manual=manual), result_event(trade),
@@ -1122,8 +1196,7 @@ class ControlBot:
         settings = self.store.settings
         if not settings["AUTO_ENABLED"]:
             return
-        account = await load_account(self.broker, self.store, now=self._now())
-        if account.loss_today >= settings["DAILY_LOSS_LIMIT_USDT"]:
+        if await loss_today(self.store, self.broker.mode, self._now()) >= settings["DAILY_LOSS_LIMIT_USDT"]:
             async with self._lock:
                 await self._switch_off_for_loss()
 
@@ -1171,13 +1244,18 @@ class ControlBot:
     async def _tap_close_yes(self, query: CallbackQuery, action: str, rest: str) -> None:
         """✅ Yes, close it: through the same path as /close. The broker then reports the end of the trade."""
         trade = await self._owner_trade(rest)
-        on_pair = [active for active in await self.broker.positions() if trade and active.pair == trade.pair]
+        broker = self._broker_for(trade) if trade else None
+        if broker is None and trade is not None and trade.is_active:
+            await self._answer(query, "This is a live trade, and the Bitunix keys are not in .env. Close it in "
+                                      "the Bitunix app.", alert=True)
+            return
+        on_pair = [active for active in await broker.positions() if active.pair == trade.pair] if broker else []
         if trade is None or not on_pair or on_pair[0].id != trade.id:
             await self._answer(query, "This trade has already ended. Nothing was done.", alert=True)
             await self._delete(query.message)
             return
         try:
-            done = await self.broker.close(trade.pair)
+            done = await broker.close(trade.pair)
         except BrokerError as error:
             await self._answer(query, _clip(f"It was not closed: {error}"), alert=True)
             return
@@ -1185,7 +1263,7 @@ class ControlBot:
         if done is None:
             await self._answer(query, "This trade has already ended. Nothing was done.", alert=True)
             return
-        await self._answer(query, "Cancelled." if done.status is TradeStatus.CANCELLED else "Closed.")
+        await self._answer(query, _closed_word(trade, done))
         if done.id != trade.id:   # never expected: the guard above checked it was this trade
             await self.say(f"⚠️ The {pair_name(done.pair)} trade that was closed is not the one on that card. "
                            "Check /positions.")
@@ -1372,13 +1450,24 @@ class ControlBot:
         today = await self.store.realised_pnl(Book.OWNER, mode=mode, since=day_start(self._now(), self._timezone))
         channel = (f"{self.channel_name or 'the signal channel'}, {self.channel_status}"
                    if self.channel_status else "")
+        wallet, free = None, None
+        if mode == "live":
+            try:
+                wallet = await self.live.wallet()   # the futures account on Bitunix
+                free = wallet.available
+            except MarketError as error:
+                log.warning("No Bitunix balance for /status: %s", error)
+        else:
+            free = await self.broker.balance()
         return Desk(
             mode=mode, paused=await self.store.is_paused(), start_balance=settings["PAPER_BALANCE_USDT"],
-            realised=summary.total, free=await self.broker.balance(), today=today, closed=summary.closed,
+            realised=summary.total, free=free, today=today, closed=summary.closed,
             won=summary.wins, lost=summary.losses, open=len(positions), max_open=settings["MAX_OPEN_POSITIONS"],
             open_pairs=tuple(trade.pair for trade in positions), waiting=len(await self.store.waiting_cards()),
             auto=settings["AUTO_ENABLED"], auto_state=await self._auto_state(), window=window_hours(settings),
-            channel=channel,
+            channel=channel, wallet=wallet.total if wallet else None,
+            in_use=wallet.margin + wallet.frozen if wallet else None,
+            live_open=0 if mode == "live" else len(await self.store.active_trades(mode="live", book=Book.OWNER)),
         )
 
     async def _cmd_start(self, message: Message) -> None:
@@ -1531,9 +1620,11 @@ class ControlBot:
             "Never auto-executed: manual cards, LATE cards, an inferred pair or direction, a signal whose own SL "
             'was on the wrong side of the entry, and a "sell" with no TP and no SL.',
         ]
-        account = await load_account(self.broker, self.store, now=now)
-        if account.loss_today >= settings["DAILY_LOSS_LIMIT_USDT"]:
-            lines.append(f"⚠️ Today's loss ({usdt(account.loss_today)}) has already reached the limit, so auto "
+        lost = await loss_today(self.store, self.broker.mode, now)
+        if self.broker.mode == "live":
+            lines.append("🔴 <b>Live mode is on</b>: a night card that counts down places a real order.")
+        if lost >= settings["DAILY_LOSS_LIMIT_USDT"]:
+            lines.append(f"⚠️ Today's loss ({usdt(lost)}) has already reached the limit, so auto "
                          "trades are refused until midnight, and the first one refused switches auto mode off again.")
         lines += [f"⚠️ {escape(problem)}" for problem in check_settings(settings)]
         lines.append("/settings shows every setting. /auto off switches it off.")
@@ -1560,7 +1651,8 @@ class ControlBot:
         await self._send_positions()
 
     async def _send_positions(self) -> None:
-        trades = await self.broker.positions()
+        # Both modes: a live trade still running after a switch to paper (or a restart) is listed too.
+        trades = await self.store.active_trades(book=Book.OWNER)
         try:
             prices = await self.market.prices(trade.pair for trade in trades)
         except MarketError:
@@ -1573,14 +1665,28 @@ class ControlBot:
         if pair is None:
             await self.say("Say which pair, for example <code>/close AKE</code>. /positions shows what is open.")
             return
-        try:
-            done = await self.broker.close(pair)
-        except BrokerError as error:
-            await self.say(f"{pair} was not closed: {escape(str(error))}")
+        # The current mode's trade first. A live trade left from before a switch or a restart is found too.
+        brokers = [self.broker] + [other for other in (self.paper, self.live)
+                                   if other is not None and other is not self.broker]
+        for broker in brokers:
+            running = [trade for trade in await broker.positions() if trade.pair == pair]
+            if not running:
+                continue
+            try:
+                done = await broker.close(pair)
+            except BrokerError as error:
+                await self.say(f"{pair} was not closed: {escape(str(error))}")
+                return
+            if done is not None and done.is_active:   # not finished yet: say where it stands
+                await self.say(f"{pair}: {_closed_word(running[0], done)}")
+            # When something was closed or cancelled, the broker has already called `on_trade`, which reported it.
             return
-        if done is None:
-            await self.say(f"There is no position or order on {pair}.")
-        # When something was closed, the broker has already called `on_trade`, which reported it.
+        if self.live is None and any(trade.pair == pair
+                                     for trade in await self.store.active_trades(mode="live", book=Book.OWNER)):
+            await self.say(f"The {pair} trade is live, and the Bitunix keys are not in .env, so Kestrel cannot "
+                           "close it. Close it in the Bitunix app.")
+            return
+        await self.say(f"There is no position or order on {pair}.")
 
     async def _cmd_stats(self, message: Message) -> None:
         await self._send_stats()
@@ -1613,10 +1719,99 @@ class ControlBot:
             await self.bot.send_document(
                 self._owner, BufferedInputFile(text.encode("utf-8-sig"), filename=name), caption=caption)
 
-    async def _cmd_live(self, message: Message) -> None:
-        await self.say("Live trading is not built yet. It is Milestone 6, and it will also need "
-                       "LIVE_ENABLED=true in .env. The bot stays in paper mode and places no real orders.")
+    async def _cmd_live(self, message: Message, command: CommandObject) -> None:
+        """/live confirm: the second switch for real orders (the first is LIVE_ENABLED in .env)."""
+        if (command.args or "").strip().lower() != "confirm":
+            await self.say(self._live_help())
+            return
+        if self._live_on:
+            await self.say("Live mode is already on. Approve places real orders on Bitunix. /paper switches back.")
+            return
+        if not self.live_enabled:
+            await self.say("Live mode stays off: LIVE_ENABLED is not true in .env. That is the first of the two "
+                           "switches. Set LIVE_ENABLED=true in .env on the server, restart the bot, then send "
+                           "/live confirm again.")
+            return
+        if self.live is None:
+            await self.say("Live mode stays off: BITUNIX_API_KEY and BITUNIX_SECRET_KEY are not in .env. "
+                           'README.md, "Live trading", says how to make the key.')
+            return
+        try:
+            wallet = await self.live.wallet()   # the key check: a signed read, nothing is placed
+        except MarketError as error:
+            await self.say(f"Live mode stays off: the key check on Bitunix failed. {escape(str(error), quote=False)}")
+            return
+        async with self._lock:
+            self._live_on = True
+            await self.store.set_setting("MODE", "live")
+            await self.store.log_event("mode", "Live mode switched on with /live confirm")
+            stopped, redrawn = await self._mode_switched()
+        settings = self.store.settings
+        positions = {"ONE_WAY": "one-way", "HEDGE": "hedge"}.get(wallet.position_mode, "unknown")
+        night = (f"auto <b>on</b>: a night card that counts down places a real order of "
+                 f"{plain(settings['NIGHT_AMOUNT_USDT'])} USDT" if settings["AUTO_ENABLED"] else "auto off")
+        lines = [
+            "🔴 <b>LIVE mode is on.</b> Approve now places real orders on Bitunix, with real money.",
+            *tree([
+                ("Free", f"{usdt(wallet.available)} in the futures account"),
+                ("In use", f"{usdt(wallet.margin + wallet.frozen)} in positions and orders"),
+                ("Positions", f"{positions} mode; each trade on isolated margin"),
+                ("Amount", f"{plain(settings['DEFAULT_AMOUNT_USDT'])} USDT a trade (DEFAULT_AMOUNT_USDT)"),
+                ("Night", night),
+                ("Restart", "comes back in paper mode: send /live confirm again"),
+            ]),
+        ]
+        if redrawn:
+            lines.append(f"{redrawn} waiting card(s) now show LIVE: Approve places them for real.")
+        if stopped:
+            lines.append(f"{stopped} card(s) stopped counting down, because the mode changed.")
+        if await self.store.is_paused():
+            lines.append("⏸️ Trading is paused: nothing executes until /resume.")
+        lines.append("/paper switches back to paper mode.")
+        await self.say("\n".join(lines))
+
+    def _live_help(self) -> str:
+        state = "on" if self._live_on else "off"
+        keys = "set" if self.live is not None else "missing"
+        enabled = "true" if self.live_enabled else "false"
+        return (f"Live mode is <b>{state}</b>. In live mode Approve places real orders on Bitunix.\n"
+                f"It needs LIVE_ENABLED=true in .env (now {enabled}), the Bitunix keys in .env (now {keys}), "
+                "and then /live confirm. A restart always comes back in paper mode.")
 
     async def _cmd_paper(self, message: Message) -> None:
-        await self.store.set_setting("MODE", "paper")
-        await self.say("Paper mode is on. No real orders are placed.")
+        lines = ["Paper mode is on. No real orders are placed."]
+        if self._live_on:
+            async with self._lock:
+                self._live_on = False
+                await self.store.set_setting("MODE", "paper")
+                await self.store.log_event("mode", "Paper mode switched on with /paper")
+                stopped, redrawn = await self._mode_switched()
+            if redrawn:
+                lines.append(f"{redrawn} waiting card(s) now show PAPER.")
+            if stopped:
+                lines.append(f"{stopped} card(s) stopped counting down, because the mode changed.")
+        else:
+            await self.store.set_setting("MODE", "paper")
+        live_open = await self.store.active_trades(mode="live", book=Book.OWNER)
+        if live_open:
+            lines.append(f"📡 {len(live_open)} live trade(s) are still running on Bitunix, with their TP and SL "
+                         "there. Kestrel keeps watching them, and ✋ Close now and /close still work.")
+        await self.say("\n".join(lines))
+
+    async def _mode_switched(self) -> tuple[int, int]:
+        """Paper became live, or live became paper. The caller holds the lock.
+
+        Every countdown stops: a night card must not place a real order that
+        started counting on paper, nor the other way round. Every waiting card
+        is drawn again, so its badge says what Approve would do now.
+        Returns (countdowns stopped, cards redrawn).
+        """
+        stopped = await self._stop_countdowns(STOPPED_BY_MODE)
+        redrawn = 0
+        for card in await self.store.waiting_cards():
+            if card.message_id is None:
+                continue
+            self._warned.pop(card.id, None)   # an "Approve anyway" given in the other mode does not carry over
+            await self._show(await self._look(card), new_picture=True)
+            redrawn += 1
+        return stopped, redrawn

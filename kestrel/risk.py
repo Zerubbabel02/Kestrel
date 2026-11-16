@@ -599,15 +599,27 @@ def day_start(now: datetime, timezone_name: str) -> datetime:
     return local.replace(hour=0, minute=0, second=0, microsecond=0)
 
 
-async def load_account(broker, store, *, auto_trades_tonight: int = 0, now: datetime | None = None) -> Account:
-    """Gather what the guards need: balance, open pairs, the pause switch, today's loss."""
+async def loss_today(store, mode: str, now: datetime | None = None) -> Decimal:
+    """The owner's net loss since midnight in TIMEZONE, in one mode. 0 when today is a win so far.
+
+    It needs no balance, so it works when Bitunix cannot be reached: the
+    daily loss limit is never skipped for want of an answer.
+    """
     now = now or datetime.now(timezone.utc)
     midnight = day_start(now, store.settings["TIMEZONE"])
-    result_today = await store.realised_pnl(Book.OWNER, mode=broker.mode, since=midnight)
+    return max(Decimal(0), -await store.realised_pnl(Book.OWNER, mode=mode, since=midnight))
+
+
+async def load_account(broker, store, *, auto_trades_tonight: int = 0, now: datetime | None = None) -> Account:
+    """Gather what the guards need: balance, open pairs, the pause switch, today's loss.
+
+    Raises `MarketError` when the broker is the live one and Bitunix cannot
+    tell the balance.
+    """
     return Account(
         free_balance=await broker.balance(),
         open_pairs=frozenset(trade.pair for trade in await broker.positions()),
         paused=await store.is_paused(),
-        loss_today=max(Decimal(0), -result_today),
+        loss_today=await loss_today(store, broker.mode, now),
         auto_trades_tonight=auto_trades_tonight,
     )

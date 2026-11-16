@@ -34,7 +34,7 @@ When the credit is gone, the account closes, even before 15 May. Avoid these:
 - **A bigger instance type.** The Free plan also allows t3.small, t4g.small, c7i-flex.large and m7i-flex.large. They cost two to ten times as much. A c7i-flex.large alone would use the whole $100 in about six weeks. Kestrel needs only a t4g.micro.
 - **"Unlimited" CPU credits.** t4g and t3 instances start in **Unlimited** mode. In that mode, when the instance works hard for a long time, AWS charges extra for the extra CPU. Step 3 switches the instance to **Standard**, which slows it down instead of charging. Kestrel is far below the limit either way. Drawing the pictures on the bot's messages (since the UI redesign) takes a few hundred milliseconds of CPU each, which changes nothing here.
 - **A second instance**, a test instance, or one left running in another region. Every instance costs the same again. The region menu (top right) shows only one region at a time. **EC2 → Global View** lists all of them.
-- **Elastic IP addresses.** A spare Elastic IP that is attached to nothing costs $3.65 a month. Kestrel does not need one.
+- **Elastic IP addresses.** A spare Elastic IP that is attached to nothing costs $3.65 a month. Kestrel only needs one if you want the Bitunix key's IP lock to survive a stop and start of the server (see "Live trading on the server").
 - **More disk, snapshots and saved images (AMIs).** Each one is charged every month, until it is deleted. A disk you detach from the instance keeps costing until it is deleted too.
 - **Extras the console offers**: a NAT gateway (about $35 a month on its own), a load balancer, an RDS database, detailed monitoring. Kestrel needs none of them. Say no to anything the console offers beyond the steps below.
 - **Large downloads from the server.** The first 100 GB a month leaving AWS are free, and Kestrel uses a tiny part of that: each picture it sends to Telegram is about 200 KB, so even a busy day of cards is a few MB. Copying big files out every day would not be free.
@@ -192,12 +192,13 @@ From now on, **do not run `kestrel run` on the laptop.** The laptop's `kestrel.d
 | Restart it | `sudo systemctl restart kestrel` |
 | Stop it | `sudo systemctl stop kestrel` |
 | Start it | `sudo systemctl start kestrel` |
+| Check the Bitunix key (reads only, safe while the bot runs) | `cd ~/Kestrel && .venv/bin/python -m kestrel bitunix` |
 
 Most of the time `/status` in Telegram is enough. The server's clock is in UTC, so times in the logs are one hour behind Lagos. The bot itself works in `TIMEZONE`, so the night window and the cards are unaffected.
 
 The bot restarts by itself 10 seconds after a crash or a lost connection, and after the server reboots. Ubuntu installs its own security updates by itself.
 
-**The server's address changes** when the instance is stopped and started again in the console (a reboot keeps it). Copy the new **Public IPv4 address** into `HostName` in `.ssh\config`.
+**The server's address changes** when the instance is stopped and started again in the console (a reboot keeps it). Copy the new **Public IPv4 address** into `HostName` in `.ssh\config`. A Bitunix key locked to the old address stops working at the same moment: see "Live trading on the server" below.
 
 ## Updating to a new milestone
 
@@ -209,6 +210,38 @@ bash deploy/update.sh
 ```
 
 It backs up the database into `backups/`, pulls the new code, installs any new libraries, restarts the bot and shows its status.
+
+A restart always brings the bot back in **paper mode**, also after an update. If you were trading live, send `/live confirm` again. Live trades that are open stay on Bitunix with their TP and SL, and the bot checks them against Bitunix as soon as it is back.
+
+## Live trading on the server
+
+The Bitunix API key lives in the server's `.env` only, never on the laptop. README.md, "Live trading", explains how to make the key (Trade permission only, no withdrawals, locked to the server's IP address).
+
+1. Put the two keys in, and keep live trading switched off for now:
+
+   ```bash
+   cd ~/Kestrel && nano .env
+   ```
+
+   ```
+   BITUNIX_API_KEY=...
+   BITUNIX_SECRET_KEY=...
+   LIVE_ENABLED=false
+   ```
+
+   Save with Ctrl+O and Enter, leave with Ctrl+X. Paste the keys straight from the Bitunix page into nano: never into a chat or an e-mail.
+
+2. Check the key from the server. This only reads (balance, position mode, open positions), places nothing, and does not touch Telegram, so it is safe while the bot runs:
+
+   ```bash
+   .venv/bin/python -m kestrel bitunix
+   ```
+
+   `Signed request: the key works from here` means Bitunix accepts this server, its Swedish IP address and the key. Anything else is explained on the next line: `code 10004` means the IP address on the key is not this server's; `code 10007` means a key was copied wrong.
+
+3. When you are ready for real orders, set `LIVE_ENABLED=true` in `.env`, restart the bot (`sudo systemctl restart kestrel`) and send `/live confirm` in Telegram.
+
+**If the server's address changes** (after a stop and start in the console), the key stops working: Bitunix answers `code 10004`, and the bot cannot place, watch or close live trades until it is fixed. Open trades keep their TP and SL on Bitunix. Put the new address on the key (Bitunix, **API Management**, edit the key), or attach an **Elastic IP** to the instance in the EC2 console so the address never changes. While the server runs, an Elastic IP costs the same $0.005 an hour as the address it has now. It costs that much while the server is stopped too, and you must release it if you ever delete the server.
 
 ## Backups
 

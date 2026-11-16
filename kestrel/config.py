@@ -194,7 +194,8 @@ class Setting:
 # placeholders too.
 SETTINGS: dict[str, Setting] = {
     "MODE": Setting("paper", _choice("paper", "live"),
-                    "paper or live. Changed with /paper and /live confirm.", locked=True),
+                    "paper or live. Changed with /paper and /live confirm. A restart always comes back in paper.",
+                    locked=True),
     "DEFAULT_AMOUNT_USDT": Setting("5", _decimal(above="0"), "Margin per trade, in USDT."),
     "NIGHT_AMOUNT_USDT": Setting("5", _decimal(above="0"), "Margin per night auto trade, in USDT."),
     "MAX_LEVERAGE": Setting("5", _integer(1, 200), "Higher signal leverage is cut to this."),

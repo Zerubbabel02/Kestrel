@@ -203,6 +203,15 @@ MIGRATIONS = [
     """
     ALTER TABLE cards ADD COLUMN photo INTEGER NOT NULL DEFAULT 0;
     """,
+    # Version 8: Milestone 6, the live broker. A live trade keeps the names
+    # Bitunix knows it by: the clientId Kestrel chose (saved before the order
+    # is sent), and the order and position IDs Bitunix gave it. Paper trades
+    # leave all three empty.
+    """
+    ALTER TABLE trades ADD COLUMN client_id TEXT;
+    ALTER TABLE trades ADD COLUMN order_id TEXT;
+    ALTER TABLE trades ADD COLUMN position_id TEXT;
+    """,
 ]
 
 
@@ -311,6 +320,9 @@ def _trade_columns(trade: Trade) -> dict[str, Any]:
         "exit_reason": trade.exit_reason.value if trade.exit_reason else None,
         "pnl": _price_text(trade.pnl),
         "plan": json.dumps(trade.plan, default=str),
+        "client_id": trade.client_id,
+        "order_id": trade.order_id,
+        "position_id": trade.position_id,
     }
 
 
@@ -344,6 +356,9 @@ def _trade(row: aiosqlite.Row) -> Trade:
         exit_reason=ExitReason(row["exit_reason"]) if row["exit_reason"] else None,
         pnl=_price(row["pnl"]),
         plan=json.loads(row["plan"]),
+        client_id=row["client_id"],
+        order_id=row["order_id"],
+        position_id=row["position_id"],
     )
 
 
@@ -747,6 +762,14 @@ class Store:
         await self._db.execute(
             f"UPDATE trades SET {assignments} WHERE id = ?", (*columns.values(), trade.id)
         )
+        await self._db.commit()
+
+    async def delete_trade(self, trade_id: int) -> None:
+        """Remove a trade that never existed outside this database: a live order Bitunix refused.
+
+        The event log keeps the record of the refusal.
+        """
+        await self._db.execute("DELETE FROM trades WHERE id = ?", (trade_id,))
         await self._db.commit()
 
     async def get_trade(self, trade_id: int) -> Trade | None:

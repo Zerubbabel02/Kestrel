@@ -427,7 +427,7 @@ async def test_a_version_3_database_gets_the_cards_table(tmp_path):
     old.close()
 
     async with await Store.open(path) as store:
-        assert await store.schema_version() == len(MIGRATIONS) == 7
+        assert await store.schema_version() == len(MIGRATIONS) == 8
         assert (await store.get_signal(1)).signal == Signal("AKEUSDT", Direction.LONG)   # nothing lost
         card = await store.add_card(Card(id=0, signal_id=1, status=CardStatus.WAITING,
                                          created_at=POSTED, expires_at=POSTED + timedelta(minutes=30)))
@@ -446,7 +446,7 @@ async def test_a_version_4_database_gets_the_signal_ledger(tmp_path):
     old.close()
 
     async with await Store.open(path) as store:
-        assert await store.schema_version() == 7
+        assert await store.schema_version() == 8
         record = await store.get_signal(1)
         assert (record.signal, record.post_price, record.baseline) == (Signal("AKEUSDT", Direction.LONG), None, None)
         assert await store.price_ranges() == {}
@@ -476,7 +476,7 @@ async def test_a_version_6_database_gets_the_photo_column_and_keeps_everything(t
     old.close()
 
     async with await Store.open(path) as store:
-        assert await store.schema_version() == len(MIGRATIONS) == 7
+        assert await store.schema_version() == len(MIGRATIONS) == 8
         card = await store.card_for_trade(1)
         # A card from before the redesign is a text message: it is edited as text from now on.
         assert (card.id, card.photo, card.text, card.message_id, card.night) == (1, False, "the old card", 55, True)
@@ -485,6 +485,39 @@ async def test_a_version_6_database_gets_the_photo_column_and_keeps_everything(t
         await store.save_card(replace(card, photo=True))
         assert (await store.get_card(1)).photo is True
         assert await store.card_for_trade(99) is None
+
+
+async def test_a_version_7_database_gets_the_bitunix_ids_and_keeps_its_trades(tmp_path):
+    """Milestone 6 adds three columns to trades. Tried on a copy, made here, never on a real kestrel.db."""
+    path = tmp_path / "copy.db"
+    old = sqlite3.connect(path)   # the database as the UI redesign left it, with an open paper trade
+    old.executescript("".join(MIGRATIONS[:7]) + "PRAGMA user_version = 7;")
+    old.execute(
+        "INSERT INTO signals (source, posted_at, detected_at, raw_text, pair, direction) "
+        "VALUES ('channel', '2026-11-14T09:30:00+00:00', '2026-11-14T09:30:01+00:00', 'x', 'ETHUSDT', 'LONG')"
+    )
+    old.execute(
+        "INSERT INTO trades (signal_id, book, mode, status, pair, direction, leverage, quantity, entry_kind, "
+        "take_profit, stop_loss, mmr, margin, created_at, checked_at) VALUES (1, 'owner', 'paper', 'open', "
+        "'ETHUSDT', 'LONG', 5, '0.012', 'market', '2100', '1900', '0.005', '4.8', "
+        "'2026-11-14T09:31:00+00:00', '2026-11-14T09:31:00+00:00')"
+    )
+    old.commit()
+    old.close()
+
+    async with await Store.open(path) as store:
+        assert await store.schema_version() == len(MIGRATIONS) == 8
+        paper = await store.get_trade(1)
+        assert (paper.pair, paper.quantity, paper.status) == ("ETHUSDT", D("0.012"), TradeStatus.OPEN)
+        assert (paper.client_id, paper.order_id, paper.position_id) == (None, None, None)
+
+        live = await store.add_trade(replace(paper, id=0, mode="live", client_id="k1t2", order_id="9001",
+                                             position_id="7001"))
+        assert (await store.get_trade(live.id)) == live          # the three names come back as they went in
+        assert [trade.id for trade in await store.active_trades(mode="live")] == [live.id]
+        await store.delete_trade(live.id)                        # a refused live order leaves no trade behind
+        assert await store.get_trade(live.id) is None
+        assert [trade.id for trade in await store.active_trades()] == [1]
 
 
 # --------------------------------------------------------------------------

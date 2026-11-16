@@ -294,10 +294,24 @@ class Trade:
     exit_reason: ExitReason | None = None
     pnl: Decimal | None = None           # after both fees; negative for a loss
     plan: Mapping = field(default_factory=dict)   # the plan it was opened from, for the record
+    # A live trade's names on Bitunix (brokers/bitunix.py). None for paper trades.
+    # `client_id` is chosen by Kestrel and saved before the order is sent, so an
+    # order whose answer was lost can be found again instead of being sent twice.
+    client_id: str | None = None
+    order_id: str | None = None
+    position_id: str | None = None
 
     @property
     def is_active(self) -> bool:
         return self.status in (TradeStatus.PENDING, TradeStatus.OPEN)
+
+    @property
+    def planned_quantity(self) -> Decimal:
+        """The quantity the plan asked for. A limit order that filled only in part has less."""
+        try:
+            return Decimal(str(self.plan["quantity"]))
+        except (KeyError, ArithmeticError, ValueError):
+            return self.quantity
 
 
 def plan_record(plan: TradePlan) -> dict:

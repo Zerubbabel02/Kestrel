@@ -630,7 +630,8 @@ def _details(trade: Trade, base: str, stages: Sequence[tuple[str, datetime | Non
         ]
         title = "🧾 Fill details"
     else:
-        rows = [f"Limit {plain(trade.limit_price)} · {amount}", f"{usdt(trade.margin)} margin"]
+        limit = plain(trade.limit_price) if trade.limit_price is not None else "market"
+        rows = [f"Limit {limit} · {amount}", f"{usdt(trade.margin)} margin"]
         title = "🧾 Order details"
     if auto:
         rows.append("Placed by night auto mode")
@@ -689,7 +690,8 @@ def trade_caption(
                      else "<i>No price right now. Tap 🔄 to try again.</i>")
         lines.append(_details(trade, base, stages, auto))
     elif trade.status is TradeStatus.PENDING:
-        lines.append(f"🕓 <b>Waiting to fill</b> at {plain(trade.limit_price)}")
+        lines.append(f"🕓 <b>Waiting to fill</b> at {plain(trade.limit_price)}" if trade.limit_price is not None
+                     else "🕓 <b>Waiting for Bitunix to confirm the fill</b> (market order)")
         rows = [("Now", plain(price))] if price is not None else []
         rows += [("TP", plain(trade.take_profit)), ("SL", plain(trade.stop_loss)),
                  ("Cancel", f"at {local(trade.expires_at, timezone_name)} if not filled")]
@@ -708,8 +710,10 @@ def trade_caption(
     else:
         ran_out = trade.expires_at is not None and trade.closed_at >= trade.expires_at
         why = "the price did not reach it in time" if ran_out else "cancelled by you"
+        if trade.limit_price is None:
+            why = "it did not fill"
         lines.append("⚪ <b>Order cancelled</b>")
-        lines += tree([("Limit", plain(trade.limit_price)),
+        lines += tree([("Limit", plain(trade.limit_price) if trade.limit_price is not None else "market"),
                        ("Ended", f"{moment_text(trade.closed_at, timezone_name, now)}, {why}")])
         lines.append("Nothing was traded.")
     return fit_caption("\n".join(lines))
@@ -727,8 +731,11 @@ def close_question(trade: Trade, price: Decimal | None, fee_rate: Decimal) -> st
     """✋ Close now asks first: what it would do, at what price, and the result it would give."""
     name = f"{pair_name(trade.pair)} {trade.direction.value}"
     if trade.status is TradeStatus.PENDING:
-        rows = [("Limit", plain(trade.limit_price))] + ([("Now", plain(price))] if price is not None else [])
-        return "\n".join([f"✋ <b>Cancel the {name} order?</b>", *tree(rows), "Nothing has been traded yet."])
+        limit = plain(trade.limit_price) if trade.limit_price is not None else "market"
+        rows = [("Limit", limit)] + ([("Now", plain(price))] if price is not None else [])
+        note = ("If part of it has filled already, that part stays open with its TP and SL."
+                if trade.mode == "live" else "Nothing has been traded yet.")
+        return "\n".join([f"✋ <b>Cancel the {name} order?</b>", *tree(rows), note])
     rows = [("Price", plain(price) if price is not None else "not known right now")]
     if price is not None:
         result = so_far(trade, price, fee_rate)
@@ -845,8 +852,8 @@ class Desk:
     mode: str                  # "paper" or "live"
     paused: bool
     start_balance: Decimal     # PAPER_BALANCE_USDT
-    realised: Decimal          # the result of every closed trade of the owner's, after fees
-    free: Decimal              # free balance: what a new trade may use
+    realised: Decimal          # the result of every closed trade of the owner's in this mode, after fees
+    free: Decimal | None       # free balance: what a new trade may use. None: Bitunix did not say (live)
     today: Decimal             # the result of the trades closed today
     closed: int
     won: int
@@ -859,10 +866,20 @@ class Desk:
     auto_state: str            # one line: "off", or the window and tonight's count
     window: str                # "00:00 to 07:00"
     channel: str               # "WILSON SPACE, watching"; "" when the listener is off
+    wallet: Decimal | None = None   # live: the Bitunix futures balance; None when Bitunix did not answer
+    in_use: Decimal | None = None   # live: what positions and waiting orders hold of it
+    live_open: int = 0              # paper mode: live trades still running on Bitunix
 
     @property
-    def balance(self) -> Decimal:
+    def balance(self) -> Decimal | None:
+        """Paper: the starting balance plus every result. Live: what Bitunix says the account holds."""
+        if self.mode == "live":
+            return self.wallet
         return self.start_balance + self.realised
+
+    @property
+    def balance_shown(self) -> str:
+        return "unknown" if self.balance is None else f"{balance_text(self.balance)} USDT"
 
 
 def window_hours(settings: Mapping) -> str:
@@ -873,19 +890,24 @@ def window_hours(settings: Mapping) -> str:
 def status_caption(desk: Desk) -> str:
     """The caption of /status: one line, and the details folded away under it."""
     opened = "nothing open" if desk.open == 0 else f"{desk.open} open"
-    first = f"📊 {desk.mode.capitalize()} balance <b>{balance_text(desk.balance)} USDT</b> · {opened}"
+    where = " on Bitunix" if desk.mode == "live" else ""
+    first = f"📊 {desk.mode.capitalize()} balance{where} <b>{desk.balance_shown}</b> · {opened}"
     if desk.paused:
         first += " · ⏸️ <b>paused</b>"
-    rows = tree([
+    rows = [
         ("Trading", "<b>PAUSED</b>, nothing executes until /resume" if desk.paused else "on"),
         ("Auto", escape(desk.auto_state)),
         ("Channel", escape(desk.channel) if desk.channel else "not watched (the listener is off)"),
         ("Open", f"{desk.open} of {desk.max_open}" + (f" ({', '.join(desk.open_pairs)})" if desk.open_pairs else "")),
         ("Waiting", f"{desk.waiting} card" + ("" if desk.waiting == 1 else "s")),
-        ("Free", usdt(desk.free)),
-        ("Today", money(desk.today)),
-    ])
-    return first + "\n<blockquote expandable>⚙️ <b>Details</b>\n" + "\n".join(rows) + "</blockquote>"
+        ("Free", usdt(desk.free) if desk.free is not None else "unknown: Bitunix did not answer"),
+    ]
+    if desk.mode == "live" and desk.in_use is not None:
+        rows.append(("In use", usdt(desk.in_use) + " in positions and orders"))
+    rows.append(("Today", money(desk.today)))
+    if desk.live_open:
+        rows.append(("Live", f"{desk.live_open} trade(s) still running on Bitunix: /positions"))
+    return first + "\n<blockquote expandable>⚙️ <b>Details</b>\n" + "\n".join(tree(rows)) + "</blockquote>"
 
 
 def status_buttons() -> list[list[Button]]:
@@ -893,11 +915,18 @@ def status_buttons() -> list[list[Button]]:
 
 
 def status_picture(desk: Desk, timezone_name: str, now: datetime) -> StatusPicture:
-    change = desk.realised / desk.start_balance * 100 if desk.start_balance else Decimal(0)
+    if desk.mode == "live":
+        # Bitunix's own balance. Kestrel did not start it, so the change is only that of its own live trades.
+        balance = "—" if desk.balance is None else balance_text(desk.balance)
+        change = f"{money(desk.realised)} from Kestrel's live trades"
+    else:
+        pct = desk.realised / desk.start_balance * 100 if desk.start_balance else Decimal(0)
+        balance = balance_text(desk.balance)
+        change = f"{money(desk.realised)} · {percent(pct)} all time"
     return StatusPicture(
         label=f"{desk.mode.upper()} BALANCE",
-        balance=balance_text(desk.balance),
-        change=f"{money(desk.realised)} · {percent(change)} all time",
+        balance=balance,
+        change=change,
         good=desk.realised >= 0,
         stats=(("TRADES", str(desk.closed)), ("WON", str(desk.won)), ("LOST", str(desk.lost)),
                ("OPEN", str(desk.open))),
@@ -915,7 +944,7 @@ def start_caption(desk: Desk) -> str:
         mode = f"{desk.mode.upper()} · " + ("no real orders" if desk.mode == "paper" else "<b>real orders</b>")
     rows = tree([
         ("Mode", mode),
-        ("Balance", f"{balance_text(desk.balance)} USDT"),
+        ("Balance", desk.balance_shown + (" on Bitunix" if desk.mode == "live" else "")),
         ("Open", f"{desk.open} of {desk.max_open}"),
         ("Channel", escape(desk.channel) if desk.channel else "not watched"),
         ("Night", f"auto on, {desk.window}" if desk.auto else "auto off"),
@@ -963,9 +992,11 @@ def positions_text(trades: Sequence[Trade], prices: Mapping[str, Decimal], now: 
         now_text = plain(price) if price is not None else "no price right now"
         dot = "🟢" if trade.direction is Direction.LONG else "🔴"
         title = f"{dot} <b>{pair_name(trade.pair)} · {trade.direction.value} · {trade.leverage}x</b>"
+        if trade.mode == "live":
+            title += " · <code>LIVE</code>"
         if trade.status is TradeStatus.PENDING:
             lines = [title + " · waiting to fill", *tree([
-                ("Limit", plain(trade.limit_price)),
+                ("Limit", plain(trade.limit_price) if trade.limit_price is not None else "market"),
                 ("Now", now_text),
                 ("Cancel", f"at {local(trade.expires_at, timezone_name)} if not filled"),
             ])]

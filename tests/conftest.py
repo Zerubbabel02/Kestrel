@@ -187,6 +187,308 @@ def bitunix():
     return FakeBitunix()
 
 
+class FakeExchange:
+    """Stands in for the signed half of fapi.bitunix.com: one futures account.
+
+    It holds orders, positions, TP/SL orders and the position history, and
+    answers the endpoints the live broker uses, shaped like the examples in
+    Bitunix's API docs. Like Bitunix, it refuses a request whose signature is
+    wrong, whose timestamp is more than a minute off, or whose JSON body has
+    spaces in it. The signature is checked here from the docs' recipe, not with
+    Kestrel's own `sign`, so a mistake there cannot hide.
+
+    Its last prices are FakeBitunix's. Tests choose how orders fill, and what
+    goes wrong:
+
+    * `fill`: "full" (at once), "none" (the order waits), or a Decimal: that much fills at once.
+    * `attach`: whether the TP and SL sent with an order end up on Bitunix.
+    * `refuse[path] = (code, msg)`: the next request to that path is refused.
+    * `drop` / `lose`: the next POST to that path times out after it was carried out / before it arrived.
+    """
+
+    API_KEY, SECRET = "test-api-key", "test-secret-key"
+    FEE = D("0.0006")
+
+    def __init__(self, market: FakeBitunix) -> None:
+        self.market = market
+        self.available = D("50")
+        self.position_mode = "ONE_WAY"
+        self.margin_modes: dict[str, str] = {}      # symbol -> CROSS or ISOLATION (CROSS when not set)
+        self.leverages: dict[str, int] = {}         # symbol -> leverage (10 when not set)
+        self.orders: dict[str, dict] = {}           # orderId -> order
+        self.positions: dict[str, dict] = {}        # positionId -> position
+        self.tpsl: dict[str, dict] = {}             # id -> pending TP/SL order
+        self.history: list[dict] = []               # closed positions
+        self.requests: list[tuple[str, str, dict]] = []   # (method, path, params or body), in order
+        self.fill: str | D = "full"
+        self.attach = True
+        self.refuse: dict[str, tuple[int, str]] = {}
+        self.drop: set[str] = set()
+        self.lose: set[str] = set()
+        self.unreachable = False                    # every request fails to connect
+        self.clock = None                           # a Clock: the times Bitunix writes on positions
+        self._next = 5000
+
+    def _ms(self) -> int:
+        moment = self.clock() if self.clock else datetime(2026, 11, 14, 12, 0, tzinfo=timezone.utc)
+        return int(moment.timestamp() * 1000)
+
+    def client(self) -> httpx.AsyncClient:
+        return httpx.AsyncClient(transport=httpx.MockTransport(self._answer), base_url=market_module.BASE_URL)
+
+    def sent(self, path: str) -> list[dict]:
+        """The params or bodies of every request made to this path."""
+        return [data for _, asked, data in self.requests if asked == path]
+
+    def _id(self) -> str:
+        self._next += 1
+        return str(self._next)
+
+    def price(self, symbol: str) -> D:
+        return D(self.market.prices[symbol])
+
+    # ----- the requests --------------------------------------------------
+
+    def _answer(self, request: httpx.Request) -> httpx.Response:
+        import hashlib
+        import time as clock
+        from kestrel.brokers import bitunix as live
+
+        if self.unreachable:
+            raise httpx.ConnectError("unreachable", request=request)
+        path = request.url.path
+        params = dict(request.url.params)
+        body = request.content.decode()
+        self.requests.append((request.method, path, json.loads(body) if body else params))
+
+        headers = request.headers
+        if headers.get("api-key") != self.API_KEY:
+            return self._error(10003, "api-key can't be empty")
+        nonce, timestamp = headers.get("nonce", ""), headers.get("timestamp", "")
+        if not nonce or len(nonce) >= 64:
+            return self._error(10010, "Nonce's length must be less than 64")
+        if not timestamp.isdigit() or abs(int(timestamp) - clock.time() * 1000) > 60_000:
+            return self._error(10011, "The request timestamp must be within 60,000 ms of the server time.")
+        query = "".join(f"{key}{params[key]}" for key in sorted(params))
+        digest = hashlib.sha256((nonce + timestamp + self.API_KEY + query + body).encode()).hexdigest()
+        if headers.get("sign") != hashlib.sha256((digest + self.SECRET).encode()).hexdigest():
+            return self._error(10007, "Sign signature error")
+        if body and body != json.dumps(json.loads(body), separators=(",", ":"), ensure_ascii=False):
+            return self._error(10007, "Sign signature error")   # the body must be sent exactly as it was signed
+
+        if path in self.refuse:
+            return self._error(*self.refuse.pop(path))
+        if path in self.lose:
+            self.lose.discard(path)
+            raise httpx.ReadTimeout("timed out", request=request)
+        data = json.loads(body) if body else {}
+        handlers = {
+            live.ACCOUNT_PATH: self._account, live.POSITION_MODE_PATH: self._position_mode,
+            live.LEVERAGE_MODE_PATH: self._leverage_mode, live.CHANGE_MARGIN_MODE_PATH: self._change_margin_mode,
+            live.CHANGE_LEVERAGE_PATH: self._change_leverage, live.POSITIONS_PATH: self._pending_positions,
+            live.HISTORY_PATH: self._history, live.PLACE_ORDER_PATH: self._place_order,
+            live.ORDER_DETAIL_PATH: self._order_detail, live.CANCEL_ORDERS_PATH: self._cancel_orders,
+            live.FLASH_CLOSE_PATH: self._flash_close, live.TPSL_PENDING_PATH: self._pending_tpsl,
+            live.POSITION_TPSL_PATH: self._position_tpsl, live.TPSL_PATH: self._place_tpsl,
+        }
+        if path not in handlers:
+            return httpx.Response(404, text="no such path")
+        response = handlers[path](params if request.method == "GET" else data)
+        if path in self.drop:
+            self.drop.discard(path)
+            raise httpx.ReadTimeout("timed out", request=request)   # it was carried out, but the answer is lost
+        return response
+
+    @staticmethod
+    def _ok(data) -> httpx.Response:
+        return httpx.Response(200, json={"code": 0, "data": data, "msg": "Success"})
+
+    @staticmethod
+    def _error(code: int, message: str) -> httpx.Response:
+        return httpx.Response(200, json={"code": code, "data": None, "msg": message})
+
+    def _account(self, params):
+        margin = sum((D(position["margin"]) for position in self.positions.values()), D(0))
+        return self._ok([{"marginCoin": "USDT", "available": str(self.available), "frozen": "0",
+                          "margin": str(margin), "transfer": str(self.available), "positionMode": self.position_mode,
+                          "crossUnrealizedPNL": "0", "isolationUnrealizedPNL": "0", "bonus": "0"}])
+
+    def _position_mode(self, params):
+        return self._ok({"positionMode": self.position_mode})
+
+    def _leverage_mode(self, params):
+        symbol = params["symbol"]
+        return self._ok({"symbol": symbol, "marginCoin": "USDT", "leverage": self.leverages.get(symbol, 10),
+                         "marginMode": self.margin_modes.get(symbol, "CROSS")})
+
+    def _change_margin_mode(self, data):
+        self.margin_modes[data["symbol"]] = data["marginMode"]
+        return self._ok(data)
+
+    def _change_leverage(self, data):
+        self.leverages[data["symbol"]] = int(data["leverage"])
+        return self._ok([data])
+
+    def _pending_positions(self, params):
+        rows = [position for position in self.positions.values()
+                if params.get("symbol") in (None, position["symbol"])
+                and params.get("positionId") in (None, position["positionId"])]
+        return self._ok(rows)
+
+    def _history(self, params):
+        rows = [row for row in self.history
+                if params.get("symbol") in (None, row["symbol"])
+                and params.get("positionId") in (None, row["positionId"])
+                and int(params.get("startTime", 0)) <= row["ctime"]]
+        return self._ok({"positionList": rows, "total": len(rows)})
+
+    def _place_order(self, data):
+        if any(order["clientId"] == data.get("clientId") for order in self.orders.values()):
+            return self._error(30042, "Client ID duplicate")
+        if self.position_mode == "HEDGE" and data.get("tradeSide") != "OPEN":
+            return self._error(10002, "Parameter Error")
+        for field in ("symbol", "qty", "side", "orderType"):
+            if field not in data:
+                return self._error(10002, "Parameter Error")
+        order = {
+            "orderId": self._id(), "clientId": data.get("clientId"), "symbol": data["symbol"],
+            "qty": data["qty"], "tradeQty": "0", "price": data.get("price"), "side": data["side"],
+            "orderType": data["orderType"], "status": "NEW", "fee": "0", "leverage": self.leverages.get(data["symbol"], 10),
+            "tpPrice": data.get("tpPrice"), "tpStopType": data.get("tpStopType"),
+            "slPrice": data.get("slPrice"), "slStopType": data.get("slStopType"), "ctime": self._ms(),
+            "mtime": self._ms(),
+        }
+        self.orders[order["orderId"]] = order
+        if self.fill == "full":
+            self.fill_order(order["orderId"])
+        elif self.fill != "none":
+            self.fill_order(order["orderId"], self.fill)
+        return self._ok({"orderId": order["orderId"], "clientId": order["clientId"]})
+
+    def _order_detail(self, params):
+        for order in self.orders.values():
+            if order["orderId"] == params.get("orderId") or (
+                    "orderId" not in params and order["clientId"] == params.get("clientId")):
+                return self._ok(dict(order))
+        return self._error(20007, "Order not found, please try it later")
+
+    def _cancel_orders(self, data):
+        done = []
+        for which in data["orderList"]:
+            for order in self.orders.values():
+                if order["orderId"] == which.get("orderId") or order["clientId"] == which.get("clientId"):
+                    if order["status"] in ("NEW", "PART_FILLED"):
+                        order["status"] = "CANCELED"
+                        done.append({"orderId": order["orderId"], "clientId": order["clientId"]})
+        return self._ok({"successList": done, "failureList": []})
+
+    def _flash_close(self, data):
+        if data["positionId"] not in self.positions:
+            return self._error(30004, "Position not exist")
+        position = self.positions[data["positionId"]]
+        self.close_position(position["positionId"], self.price(position["symbol"]))
+        return self._ok({"positionId": data["positionId"]})
+
+    def _pending_tpsl(self, params):
+        rows = [order for order in self.tpsl.values()
+                if params.get("symbol") in (None, order["symbol"])
+                and params.get("positionId") in (None, order["positionId"])]
+        return self._ok(rows)
+
+    def _position_tpsl(self, data):
+        if data["positionId"] not in self.positions:
+            return self._error(30004, "Position not exist")
+        if any(order["positionId"] == data["positionId"] and order["whole"] for order in self.tpsl.values()):
+            return self._error(10002, "Parameter Error")   # a position has one position TP/SL order at most
+        self._add_tpsl(data["symbol"], data["positionId"], data.get("tpPrice"), data.get("slPrice"), None, whole=True)
+        return self._ok({"orderId": self._next})
+
+    def _place_tpsl(self, data):
+        if data["positionId"] not in self.positions:
+            return self._error(30004, "Position not exist")
+        self._add_tpsl(data["symbol"], data["positionId"], data.get("tpPrice"), data.get("slPrice"),
+                       data.get("slQty") or data.get("tpQty"), whole=False)
+        return self._ok({"orderId": self._next})
+
+    # ----- what happens on the exchange, moved by the tests ---------------
+
+    def _add_tpsl(self, symbol, position_id, tp, sl, qty, *, whole: bool) -> None:
+        order_id = self._id()
+        self.tpsl[order_id] = {
+            "id": order_id, "positionId": position_id, "symbol": symbol, "base": symbol.removesuffix("USDT"),
+            "quote": "USDT", "tpPrice": tp, "tpStopType": "LAST_PRICE", "slPrice": sl, "slStopType": "MARK_PRICE",
+            "tpOrderType": "MARKET", "slOrderType": "MARKET",
+            "tpQty": None if whole or tp is None else qty, "slQty": None if whole or sl is None else qty,
+            "whole": whole,
+        }
+
+    def fill_order(self, order_id: str, qty: D | None = None) -> None:
+        """Fill a waiting order, all of what is left or `qty` of it, at its limit price (or the last price)."""
+        order = self.orders[order_id]
+        left = D(order["qty"]) - D(order["tradeQty"])
+        qty = left if qty is None else min(D(qty), left)
+        price = D(order["price"]) if order["price"] else self.price(order["symbol"])
+        side = "LONG" if order["side"] == "BUY" else "SHORT"
+        leverage = self.leverages.get(order["symbol"], 10)
+        fee = qty * price * self.FEE
+        order["tradeQty"] = str(D(order["tradeQty"]) + qty)
+        order["fee"] = str(D(order["fee"]) + fee)
+        order["status"] = "FILLED" if D(order["tradeQty"]) >= D(order["qty"]) else "PART_FILLED"
+        position = next((p for p in self.positions.values() if p["symbol"] == order["symbol"] and p["side"] == side),
+                        None)
+        if position is None:
+            position = {"positionId": self._id(), "symbol": order["symbol"], "qty": "0", "entryValue": "0",
+                        "side": side, "positionMode": self.position_mode, "marginMode": "ISOLATION",
+                        "leverage": leverage, "fee": "0", "funding": "0", "realizedPNL": "0", "margin": "0",
+                        "unrealizedPNL": "0", "liqPrice": "0", "marginRate": "0", "avgOpenPrice": "0",
+                        "ctime": self._ms(), "mtime": self._ms()}
+            self.positions[position["positionId"]] = position
+        value = D(position["entryValue"]) + qty * price
+        total = D(position["qty"]) + qty
+        position.update(qty=str(total), entryValue=str(value), avgOpenPrice=str(value / total),
+                        margin=str(value / leverage), fee=str(D(position["fee"]) + fee),
+                        liqPrice=str((value / total) * (1 - D(1) / leverage) if side == "LONG"
+                                     else (value / total) * (1 + D(1) / leverage)))
+        self.available -= qty * price / leverage + fee
+        if self.attach and (order["tpPrice"] or order["slPrice"]):
+            self._add_tpsl(order["symbol"], position["positionId"], order["tpPrice"], order["slPrice"], str(qty),
+                           whole=False)
+
+    def close_position(self, position_id: str, price: D, *, liquidated: bool = False, funding: D = D(0)) -> None:
+        """The position closes at `price` (a TP or SL that triggered, a flash close, a liquidation)."""
+        position = self.positions.pop(position_id)
+        qty, entry = D(position["qty"]), D(position["avgOpenPrice"])
+        sign = 1 if position["side"] == "LONG" else -1
+        exit_fee = D(0) if liquidated else qty * price * self.FEE
+        realized = -D(position["margin"]) if liquidated else (price - entry) * qty * sign
+        self.history.append({
+            "positionId": position_id, "symbol": position["symbol"], "maxQty": str(qty), "entryPrice": str(entry),
+            "closePrice": str(price), "liqQty": str(qty) if liquidated else "0", "side": position["side"],
+            "marginMode": "ISOLATION", "positionMode": position["positionMode"], "leverage": position["leverage"],
+            "fee": str(D(position["fee"]) + exit_fee), "funding": str(funding), "realizedPNL": str(realized),
+            "liqPrice": position["liqPrice"], "ctime": position["ctime"], "mtime": self._ms(),
+        })
+        self.available += D(position["margin"]) + realized - exit_fee + funding
+        self.tpsl = {key: order for key, order in self.tpsl.items() if order["positionId"] != position_id}
+
+    def trigger(self, position_id: str, kind: str) -> None:
+        """The position's TP or SL triggers, at its own price."""
+        order = next(order for order in self.tpsl.values()
+                     if order["positionId"] == position_id and order[f"{kind}Price"])
+        self.close_position(position_id, D(order[f"{kind}Price"]))
+
+    def position(self, symbol: str) -> dict:
+        return next(position for position in self.positions.values() if position["symbol"] == symbol)
+
+    def stop_losses(self, position_id: str) -> list[dict]:
+        return [order for order in self.tpsl.values() if order["positionId"] == position_id and order["slPrice"]]
+
+
+@pytest.fixture
+def exchange(bitunix):
+    return FakeExchange(bitunix)
+
+
 _TELEGRAM_TAGS = {"b", "i", "u", "s", "code", "pre", "blockquote", "a"}
 _TAG = re.compile(r'<(/?)([a-z-]+)((?: [a-z-]+(?:="[^"<>]*")?)*)>')
 _ENTITY = re.compile(r"&(?:lt|gt|amp|quot|#\d+|#x[0-9a-fA-F]+);")
@@ -367,4 +669,8 @@ class FakeTelegram(BaseSession):
 
 @pytest.fixture(autouse=True)
 def no_waiting_between_retries(monkeypatch):
+    from kestrel.brokers import bitunix as live
+
     monkeypatch.setattr(market_module, "RETRY_WAIT_SEC", 0)
+    for name in ("RETRY_WAIT_SEC", "FILL_WAIT_SEC", "FIND_WAIT_SEC"):
+        monkeypatch.setattr(live, name, 0)

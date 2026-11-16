@@ -36,6 +36,8 @@ from PIL import Image
 
 from kestrel.bot import CONFIRM_WINDOW, MENU, ControlBot, apply_edit
 from kestrel.brokers.base import BrokerError
+from kestrel.brokers import bitunix as live_module
+from kestrel.brokers.bitunix import BitunixClient, LiveBroker
 from kestrel.brokers.paper import PaperBroker
 from kestrel.cards import SHARE_CAPTION
 from kestrel.market import Market
@@ -45,7 +47,7 @@ from kestrel.picture import NightPicture, ResultPicture, SignalPicture, StatusPi
 from kestrel.risk import assess, load_account
 from kestrel.store import Store
 
-from conftest import SAMPLES, Clock, FakeTelegram, check_telegram_html
+from conftest import SAMPLES, Clock, FakeExchange, FakeTelegram, check_telegram_html
 
 OWNER, STRANGER = 42, 99
 START = datetime(2026, 11, 14, 12, 0, tzinfo=timezone.utc)   # 13:00 on the owner's clock (Africa/Lagos)
@@ -134,8 +136,12 @@ class Phone:
 
 
 @asynccontextmanager
-async def chat(tmp_path, bitunix, eth="2000", renderer=None, **settings):
-    """The whole bot wired together against the fakes, with ETH at a round price."""
+async def chat(tmp_path, bitunix, eth="2000", renderer=None, exchange=None, live_enabled=True, **settings):
+    """The whole bot wired together against the fakes, with ETH at a round price.
+
+    With `exchange` (a FakeExchange) the Bitunix keys count as set, and the
+    live broker trades on that fake account. `live_enabled` is LIVE_ENABLED.
+    """
     bitunix.prices["ETHUSDT"] = eth
     pictures = []
 
@@ -149,12 +155,19 @@ async def chat(tmp_path, bitunix, eth="2000", renderer=None, **settings):
         async with Market(bitunix.client()) as market:
             clock = Clock(START)
             broker = PaperBroker(store, market, clock)
+            live = None
+            if exchange is not None:
+                exchange.clock = clock
+                client = BitunixClient(FakeExchange.API_KEY, FakeExchange.SECRET, client=exchange.client())
+                live = LiveBroker(store, market, client, clock)
             telegram = FakeTelegram()
             control = ControlBot(token="123456:TEST", owner_id=OWNER, store=store, market=market,
-                                 broker=broker, session=telegram, clock=clock, renderer=renderer or quick)
+                                 broker=broker, live=live, live_enabled=live_enabled, session=telegram, clock=clock,
+                                 renderer=renderer or quick)
             yield SimpleNamespace(
                 store=store, market=market, broker=broker, clock=clock, bitunix=bitunix, pictures=pictures,
-                telegram=telegram, control=control, phone=Phone(control, telegram, clock),
+                telegram=telegram, control=control, phone=Phone(control, telegram, clock), live=live,
+                exchange=exchange, quick=quick,
             )
 
 
@@ -1344,14 +1357,177 @@ async def test_export_sends_the_signals_and_the_trades_as_two_files(tmp_path, bi
             "Signals: 1", "Trades of both books: 1. The signal_id column links to the signals file."]
 
 
-async def test_live_mode_cannot_be_switched_on_yet(tmp_path, bitunix):
+# --------------------------------------------------------------------------
+# Live mode: the two switches, and live trades after a restart
+# --------------------------------------------------------------------------
+
+def last_rows(env) -> dict[str, str]:
+    """The tree rows of the newest message."""
+    return env.phone.rows(env.telegram.sent[-1])
+
+
+async def test_live_mode_stays_off_without_the_bitunix_keys(tmp_path, bitunix):
     async with chat(tmp_path, bitunix) as env:
+        await env.phone.send("/live")
+        assert env.telegram.last.startswith("Live mode is <b>off</b>.") and "(now missing)" in env.telegram.last
         await env.phone.send("/live confirm")
-        assert env.telegram.last.startswith("Live trading is not built yet.")
-        assert env.store.settings["MODE"] == "paper" and env.broker.mode == "paper"
+        assert env.telegram.last.startswith(
+            "Live mode stays off: BITUNIX_API_KEY and BITUNIX_SECRET_KEY are not in .env.")
+        assert env.store.settings["MODE"] == "paper" and env.control.broker is env.broker
         await env.phone.send("/paper")
         assert env.telegram.last == "Paper mode is on. No real orders are placed."
         assert env.store.settings["MODE"] == "paper"
+
+
+async def test_live_mode_stays_off_until_live_enabled_is_true(tmp_path, bitunix, exchange):
+    async with chat(tmp_path, bitunix, exchange=exchange, live_enabled=False) as env:
+        await env.phone.send("/live confirm")
+        assert env.telegram.last.startswith("Live mode stays off: LIVE_ENABLED is not true in .env.")
+        assert env.store.settings["MODE"] == "paper" and env.control.broker is env.broker
+        assert exchange.requests == []                    # Bitunix was not even asked
+
+
+async def test_live_mode_stays_off_when_bitunix_refuses_the_key(tmp_path, bitunix, exchange):
+    async with chat(tmp_path, bitunix, exchange=exchange) as env:
+        exchange.refuse[live_module.ACCOUNT_PATH] = (10004, "The current ip is not in the apikey ip whitelist")
+        await env.phone.send("/live confirm")
+        assert env.telegram.last == (
+            "Live mode stays off: the key check on Bitunix failed. Bitunix said: The current ip is not in the "
+            "apikey ip whitelist (code 10004): this server's IP address is not on the API key's IP list on Bitunix")
+        assert env.store.settings["MODE"] == "paper" and env.control.broker is env.broker
+
+
+async def test_live_confirm_switches_on_and_approve_places_a_real_order(tmp_path, bitunix, exchange):
+    async with chat(tmp_path, bitunix, exchange=exchange) as env:
+        await env.phone.send("/live confirm")
+        assert env.telegram.last.splitlines()[0] == (
+            "🔴 <b>LIVE mode is on.</b> Approve now places real orders on Bitunix, with real money.")
+        rows = last_rows(env)
+        assert rows["Free"] == "50 USDT in the futures account"
+        assert rows["Positions"] == "one-way mode; each trade on isolated margin"
+        assert rows["Night"] == "auto off"
+        assert rows["Restart"] == "comes back in paper mode: send /live confirm again"
+        assert env.store.settings["MODE"] == "live" and env.control.broker is env.live
+
+        await env.phone.send(ETH)
+        assert "<code>LIVE</code>" in env.phone.lines()[1]
+        await env.phone.tap("Approve")
+        [order] = exchange.sent(live_module.PLACE_ORDER_PATH)
+        assert (order["qty"], order["tpPrice"], order["slPrice"]) == ("0.012", "2100", "1900")
+        [trade] = await env.live.positions()
+        assert trade.status is TradeStatus.OPEN and trade.mode == "live"
+        assert env.phone.buttons() == OPEN_BUTTONS and "📈 <b>Open</b>" in env.phone.text()
+        assert await env.broker.positions() == []         # nothing on paper
+
+        await env.phone.send("/status")                   # the balance is Bitunix's own
+        assert env.telegram.last.startswith("📊 Live balance on Bitunix <b>49.99 USDT</b> · 1 open")
+        assert last_rows(env)["Free"] == "45.19 USDT" and last_rows(env)["In use"] == "4.8 USDT in positions and orders"
+        assert env.pictures[-1].picture.label == "LIVE BALANCE"
+
+        await env.phone.send("/paper")
+        assert env.telegram.last.splitlines() == [
+            "Paper mode is on. No real orders are placed.",
+            "📡 1 live trade(s) are still running on Bitunix, with their TP and SL there. Kestrel keeps watching "
+            "them, and ✋ Close now and /close still work.",
+        ]
+        assert env.store.settings["MODE"] == "paper" and env.control.broker is env.broker
+        await env.phone.send("/positions")
+        assert "ETH/USDT · LONG · 5x</b> · <code>LIVE</code>" in env.telegram.last
+        await env.phone.send("/close ETH")                # in paper mode, it still closes the live trade
+        assert exchange.sent(live_module.FLASH_CLOSE_PATH) == [{"positionId": trade.position_id}]
+        [closed] = await env.store.closed_trades(Book.OWNER, mode="live")
+        assert closed.id == trade.id and closed.exit_reason is ExitReason.MANUAL
+        assert isinstance(env.pictures[-1].picture, ResultPicture)
+
+
+async def test_a_mode_switch_redraws_waiting_cards_and_stops_their_countdowns(tmp_path, bitunix, exchange):
+    async with chat(tmp_path, bitunix, exchange=exchange, AUTO_ENABLED="true", AUTO_WINDOW_START="12:00",
+                    AUTO_WINDOW_END="14:00") as env:
+        record = await channel_post(env, "ETH/USDT\nLong position\nEntry cmp\nTp 2100\nSl 1900\nLeverage 5x")
+        card = await env.control.open_card(record)
+        assert card.auto_at is not None                   # a night card, counting down on paper
+        assert "<code>PAPER</code>" in env.phone.lines(card.message_id)[1]
+
+        await env.phone.send("/live confirm")
+        assert "1 waiting card(s) now show LIVE: Approve places them for real." in env.telegram.last
+        assert "1 card(s) stopped counting down, because the mode changed." in env.telegram.last
+        assert "a night card that counts down places a real order" in last_rows(env)["Night"]
+        assert "<code>LIVE</code>" in env.phone.lines(card.message_id)[1]
+        stored = await env.store.get_card(card.id)
+        assert stored.auto_at is None and "mode changed between paper and live" in stored.auto_note
+
+        await env.phone.send("/paper")
+        assert "1 waiting card(s) now show PAPER." in env.telegram.last
+        assert "<code>PAPER</code>" in env.phone.lines(card.message_id)[1]
+        assert exchange.sent(live_module.PLACE_ORDER_PATH) == []
+
+
+async def test_after_a_restart_the_bot_is_in_paper_mode_and_still_looks_after_live_trades(tmp_path, bitunix,
+                                                                                          exchange):
+    """The owner's check 1: after a restart in paper mode, a live position is still checked against
+    Bitunix at startup, watched, reported and closable."""
+    async with chat(tmp_path, bitunix, exchange=exchange) as env:
+        await env.phone.send("/live confirm")
+        card = await approved(env)
+        [trade] = await env.live.positions()
+        exchange.tpsl.clear()                             # while the bot was off, the stop loss went missing
+
+        # The restart: a new bot and a new live broker, on the same database and in the same chat.
+        client = BitunixClient(FakeExchange.API_KEY, FakeExchange.SECRET, client=exchange.client())
+        live = LiveBroker(env.store, env.market, client, env.clock)
+        control = ControlBot(token="123456:TEST", owner_id=OWNER, store=env.store, market=env.market,
+                             broker=env.broker, live=live, live_enabled=True, session=env.telegram,
+                             clock=env.clock, renderer=env.quick)
+        phone = Phone(control, env.telegram, env.clock)
+        await control.start()
+        try:
+            hello = env.telegram.last.splitlines()
+            assert hello[0] == "<b>Kestrel started in PAPER mode.</b>"
+            assert ("🔴 Live mode was on before the restart. Kestrel is back in <b>paper mode</b>: no real orders. "
+                    "Send /live confirm to trade live again.") in hello
+            assert any(line.startswith("📡 1 live trade(s) are still running on Bitunix") for line in hello)
+            assert env.store.settings["MODE"] == "paper" and control.broker is env.broker
+
+            await live.check(startup=True)                # the watcher's first look
+            assert len(exchange.stop_losses(trade.position_id)) == 1    # the missing stop loss is back
+            assert env.telegram.last == ("🔎 <b>Live trades checked against Bitunix</b>\n"
+                                         "• ETHUSDT LONG: open on Bitunix, its stop loss is in place.")
+
+            await phone.send("/positions")
+            assert "<code>LIVE</code>" in env.telegram.last
+            await phone.tap("Close now", card)            # the card from before the restart still works
+            await phone.tap("Yes, close it", env.telegram.sent[-1])
+            [closed] = await env.store.closed_trades(Book.OWNER, mode="live")
+            assert closed.id == trade.id and closed.exit_reason is ExitReason.MANUAL
+            assert phone.buttons(card) == []                # the card shows the closed trade
+            assert isinstance(env.pictures[-1].picture, ResultPicture)
+            assert exchange.positions == {}
+        finally:
+            await control.stop()
+            await client.close()
+
+
+async def test_status_in_live_mode_says_when_bitunix_does_not_answer(tmp_path, bitunix, exchange):
+    async with chat(tmp_path, bitunix, exchange=exchange) as env:
+        await env.phone.send("/live confirm")
+        exchange.unreachable = True
+        await env.phone.send("/status")
+        assert env.telegram.last.startswith("📊 Live balance on Bitunix <b>unknown</b> · nothing open")
+        assert last_rows(env)["Free"] == "unknown: Bitunix did not answer"
+
+
+async def test_a_live_limit_order_that_fills_in_part_is_reported_with_its_part(tmp_path, bitunix, exchange):
+    async with chat(tmp_path, bitunix, exchange=exchange) as env:
+        exchange.fill = D("0.005")
+        await env.phone.send("/live confirm")
+        await env.phone.send("/trade ETH long entry 1990 tp 2100 sl 1900 lev 5")
+        await env.phone.tap("Approve")
+        assert "🕓 <b>Waiting to fill</b> at 1990" in env.phone.text()
+        env.clock.advance(minutes=31)                    # LIMIT_TTL_MIN: the rest is cancelled
+        await env.live.check()
+        assert env.telegram.last.startswith("🟡 <b>Limit order filled in part</b>: 0.005 of 0.012 at 1990. "
+                                            "The rest is cancelled.")
+        assert env.phone.buttons() == OPEN_BUTTONS
 
 
 async def test_start_is_a_welcome_picture_with_the_desk_and_the_commands(tmp_path, bitunix):

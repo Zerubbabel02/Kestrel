@@ -16,11 +16,12 @@ from telethon.tl.types import User
 
 import kestrel.main as cli
 from kestrel import config
+from kestrel.brokers.bitunix import BitunixClient
 from kestrel.config import Secrets
 from kestrel.market import Market
 from kestrel.store import Store
 
-from conftest import SAMPLES, FakeTelegram
+from conftest import SAMPLES, FakeExchange, FakeTelegram
 from test_listener import FakeClient, channel_entity
 
 AKE = str(SAMPLES / "real" / "signal_ake.txt")
@@ -184,7 +185,7 @@ def test_check_reports_bitunix_and_the_settings(run):
     assert code == 0
     assert "No clashes between the settings." in output
     assert "reachable, 6 USDT pairs listed" in output          # the six recorded in the fixtures
-    assert "schema version 7" in output
+    assert "schema version 8" in output
     assert "Listener: off, it needs TG_API_ID, TG_API_HASH, CHANNEL in .env" in output
     assert "Control bot: cannot start yet, needs TG_BOT_TOKEN and OWNER_ID" in output
 
@@ -255,6 +256,63 @@ def test_run_starts_even_when_bitunix_cannot_be_reached(run, telegram, bitunix):
     assert code == 0
     assert "Bitunix could not be reached" in output and "Starting anyway." in output
     assert telegram.texts[0].startswith("<b>Kestrel started in PAPER mode.</b>")
+
+
+def test_run_with_the_bitunix_keys_still_starts_in_paper_mode(run, telegram, monkeypatch, exchange):
+    keys = dict(bitunix_api_key=FakeExchange.API_KEY, bitunix_secret_key=FakeExchange.SECRET)
+    monkeypatch.setattr(cli, "load_secrets",
+                        lambda: Secrets(tg_bot_token="123456:TEST", owner_id=42, live_enabled=True, **keys))
+    monkeypatch.setattr(cli, "open_bitunix",
+                        lambda secrets: BitunixClient(FakeExchange.API_KEY, FakeExchange.SECRET, client=exchange.client()))
+    code, output = run("run")
+    assert code == 0
+    assert ("Live trading: keys set, LIVE_ENABLED=true. Live mode starts only with /live confirm in the bot."
+            in output)
+    assert telegram.texts[0].startswith("<b>Kestrel started in PAPER mode.</b>")
+    assert [path for method, path, _ in exchange.requests if method == "POST"] == []   # nothing was placed
+
+
+# --------------------------------------------------------------------------
+# bitunix
+# --------------------------------------------------------------------------
+
+@pytest.fixture
+def keys(monkeypatch, exchange):
+    """Both Bitunix keys in .env, and Bitunix's signed half played by FakeExchange."""
+    monkeypatch.setattr(cli, "load_secrets", lambda: Secrets(
+        bitunix_api_key=FakeExchange.API_KEY, bitunix_secret_key=FakeExchange.SECRET))
+    monkeypatch.setattr(cli, "open_bitunix",
+                        lambda secrets: BitunixClient(FakeExchange.API_KEY, FakeExchange.SECRET, client=exchange.client()))
+    return exchange
+
+
+def test_bitunix_check_needs_both_keys(run):
+    code, output = run("bitunix")
+    assert code == 1
+    assert "BITUNIX_API_KEY empty" in lines(output) and "BITUNIX_SECRET_KEY empty" in lines(output)
+    assert "Both keys are needed in .env." in output
+
+
+def test_bitunix_check_reads_the_account_and_never_shows_the_keys(run, keys):
+    code, output = run("bitunix")
+    assert code == 0
+    shown = lines(output)
+    assert "BITUNIX_API_KEY set" in shown and "LIVE_ENABLED false" in shown
+    assert "Public API: reachable, 6 pairs listed" in output
+    assert "Signed request: the key works from here" in output
+    assert "Futures account 50 USDT free, 0 USDT in orders, 0 USDT in positions" in shown
+    assert "Position mode one-way" in shown and "Open positions none" in shown
+    assert "LIVE_ENABLED is false, so the bot cannot trade live yet." in output
+    assert FakeExchange.API_KEY not in output and FakeExchange.SECRET not in output
+    assert [method for method, _, _ in keys.requests] == ["GET", "GET"]   # reads only: nothing is placed
+
+
+def test_bitunix_check_explains_an_ip_that_is_not_on_the_list(run, keys):
+    keys.refuse["/api/v1/futures/account"] = (10004, "The current ip is not in the apikey ip whitelist")
+    code, output = run("bitunix")
+    assert code == 1
+    assert "this server's IP address is not on the API key's IP list on Bitunix" in output
+    assert "add this server's public IP address to the key's IP list" in output
 
 
 def test_run_needs_the_bot_token_and_the_owner_id(run):
