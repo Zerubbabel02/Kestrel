@@ -1,0 +1,169 @@
+{
+ "about": "Real Bitunix answers from the first live test, 16 Nov 2026, taken read-only on the server after trade 5 (XRPUSDT LONG 2, hedge mode) filled. pending_positions and pending_tpsl are copied from advisor/m6_first_live_test.md, with subAccountId replaced. trading_pair and tiers are Bitunix's public answers for XRPUSDT from the same day.",
+ "order_id": "2122344073133948928",
+ "client_id": "k4t5",
+ "trading_pair": {
+  "symbol": "XRPUSDT",
+  "base": "XRP",
+  "quote": "USDT",
+  "minTradeVolume": "2",
+  "minBuyPriceOffset": "-0.95",
+  "maxSellPriceOffset": "100",
+  "maxLimitOrderVolume": "10000000",
+  "maxMarketOrderVolume": "2000000",
+  "basePrecision": 1,
+  "quotePrecision": 4,
+  "maxLeverage": 100,
+  "minLeverage": 1,
+  "defaultLeverage": 10,
+  "defaultMarginMode": "2",
+  "priceProtectScope": "0.02",
+  "symbolStatus": "OPEN",
+  "isApiSupported": true,
+  "maxFundingRate": "0.375",
+  "minFundingRate": "-0.375",
+  "launchTime": "1719403200000"
+ },
+ "tiers": [
+  {
+   "symbol": "XRPUSDT",
+   "level": 1,
+   "startValue": "0",
+   "endValue": "60000",
+   "leverage": 100,
+   "maintenanceMarginRate": "0.005"
+  },
+  {
+   "symbol": "XRPUSDT",
+   "level": 2,
+   "startValue": "60000",
+   "endValue": "120000",
+   "leverage": 75,
+   "maintenanceMarginRate": "0.006"
+  },
+  {
+   "symbol": "XRPUSDT",
+   "level": 3,
+   "startValue": "120000",
+   "endValue": "200000",
+   "leverage": 50,
+   "maintenanceMarginRate": "0.01"
+  },
+  {
+   "symbol": "XRPUSDT",
+   "level": 4,
+   "startValue": "200000",
+   "endValue": "400000",
+   "leverage": 40,
+   "maintenanceMarginRate": "0.0125"
+  },
+  {
+   "symbol": "XRPUSDT",
+   "level": 5,
+   "startValue": "400000",
+   "endValue": "1000000",
+   "leverage": 25,
+   "maintenanceMarginRate": "0.02"
+  },
+  {
+   "symbol": "XRPUSDT",
+   "level": 6,
+   "startValue": "1000000",
+   "endValue": "1500000",
+   "leverage": 20,
+   "maintenanceMarginRate": "0.025"
+  },
+  {
+   "symbol": "XRPUSDT",
+   "level": 7,
+   "startValue": "1500000",
+   "endValue": "2000000",
+   "leverage": 10,
+   "maintenanceMarginRate": "0.05"
+  },
+  {
+   "symbol": "XRPUSDT",
+   "level": 8,
+   "startValue": "2000000",
+   "endValue": "4000000",
+   "leverage": 5,
+   "maintenanceMarginRate": "0.1"
+  },
+  {
+   "symbol": "XRPUSDT",
+   "level": 9,
+   "startValue": "4000000",
+   "endValue": "20000000",
+   "leverage": 2,
+   "maintenanceMarginRate": "0.25"
+  },
+  {
+   "symbol": "XRPUSDT",
+   "level": 10,
+   "startValue": "20000000",
+   "endValue": "30000000",
+   "leverage": 1,
+   "maintenanceMarginRate": "0.5"
+  }
+ ],
+ "pending_positions": [
+  {
+   "positionId": "2226648834554673980",
+   "symbol": "XRPUSDT",
+   "marginCoin": null,
+   "qty": "2",
+   "entryValue": "1.9226",
+   "side": "BUY",
+   "marginMode": "ISOLATION",
+   "positionMode": "HEDGE",
+   "leverage": 2,
+   "fee": "-0.00115356",
+   "funding": "0",
+   "realizedPNL": "-0.00115356",
+   "margin": "0.96247636",
+   "unrealizedPNL": "-0.0084",
+   "liqPrice": "0.485",
+   "avgOpenPrice": "0.9613",
+   "marginRate": "0.0101",
+   "ctime": "1794841233000",
+   "mtime": "1794841233000",
+   "subAccountId": "000000000"
+  }
+ ],
+ "pending_tpsl": [
+  {
+   "id": "5267339600204606404",
+   "positionId": "2226648834554673980",
+   "symbol": "XRPUSDT",
+   "base": "XRP",
+   "quote": "USDT",
+   "tpPrice": "1.1534",
+   "tpStopType": "LAST_PRICE",
+   "slPrice": null,
+   "slStopType": "LAST_PRICE",
+   "tpOrderType": "MARKET",
+   "tpOrderPrice": null,
+   "slOrderType": null,
+   "slOrderPrice": null,
+   "tpQty": "2",
+   "slQty": null
+  },
+  {
+   "id": "7336969927042285941",
+   "positionId": "2226648834554673980",
+   "symbol": "XRPUSDT",
+   "base": "XRP",
+   "quote": "USDT",
+   "tpPrice": null,
+   "tpStopType": "LAST_PRICE",
+   "slPrice": "0.8651",
+   "slStopType": "MARK_PRICE",
+   "tpOrderType": null,
+   "tpOrderPrice": null,
+   "slOrderType": "MARKET",
+   "slOrderPrice": null,
+   "tpQty": null,
+   "slQty": "2"
+  }
+ ]
+}

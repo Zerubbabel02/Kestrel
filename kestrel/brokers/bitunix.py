@@ -311,7 +311,7 @@ class Position:
 
     id: str
     symbol: str
-    side: str                       # LONG or SHORT
+    side: str                       # LONG or SHORT, whichever way Bitunix wrote it (side_name)
     qty: Decimal
     entry: Decimal                  # average open price
     margin: Decimal
@@ -319,12 +319,24 @@ class Position:
     opened_at: datetime | None
 
 
+# The docs write a position's side as LONG or SHORT, but the real API answers BUY
+# or SELL (seen on the first live test, 16 Nov 2026, in hedge mode). Both are
+# read the same way, for positions and for the position history alike.
+_SIDE_NAMES = {"LONG": "LONG", "BUY": "LONG", "SHORT": "SHORT", "SELL": "SHORT"}
+
+
+def side_name(value: Any) -> str:
+    """A side as Bitunix wrote it on a position or a history row, read as LONG or SHORT."""
+    text = str(value or "").strip().upper()
+    return _SIDE_NAMES.get(text, text)
+
+
 def _position(row: Mapping[str, Any]) -> Position:
     liquidation = _dec(row.get("liqPrice"))
     return Position(
         id=str(row.get("positionId") or ""),
         symbol=str(row.get("symbol") or ""),
-        side=str(row.get("side") or "").upper(),
+        side=side_name(row.get("side")),
         qty=_dec(row.get("qty")),
         entry=_dec(row.get("avgOpenPrice")),
         margin=_dec(row.get("margin")),
@@ -352,6 +364,12 @@ def covers(orders: Iterable[Mapping[str, Any]], kind: str, qty: Decimal) -> bool
             return True
         total += amount
     return total >= qty
+
+
+def _working(order: Mapping[str, Any]) -> bool:
+    """Whether an order may still fill. One that has filled its whole quantity is done, whatever its status says."""
+    qty, filled = _dec(order.get("qty")), _dec(order.get("tradeQty"))
+    return str(order.get("status") or "").upper() in WORKING and not (qty > 0 and filled >= qty)
 
 
 def _rows(data: Any, key: str) -> list[dict]:
@@ -621,12 +639,12 @@ class LiveBroker:
             return await self._save(replace(trade, checked_at=now))
         if trade.order_id is None and order.get("orderId"):
             trade = replace(trade, order_id=str(order["orderId"]))
-        working = str(order.get("status") or "").upper() in WORKING
+        working = _working(order)
         due = trade.id in self._cancelling or (trade.expires_at is not None and now >= trade.expires_at)
         if working and due:
             await self._cancel_order(trade)
             order = await self._order_detail(trade) or order
-            working = str(order.get("status") or "").upper() in WORKING
+            working = _working(order)
             if working:   # Bitunix has not finished cancelling: the next look tries again
                 log.info("The %s order (trade %d) is not cancelled yet", trade.pair, trade.id)
         if not working:
@@ -721,7 +739,7 @@ class LiveBroker:
         if trade.position_id:
             rows = [row for row in rows if str(row.get("positionId")) == trade.position_id]
         else:
-            rows = [row for row in rows if str(row.get("side") or "").upper() == _side(trade.direction)
+            rows = [row for row in rows if side_name(row.get("side")) == _side(trade.direction)
                     and int(_dec(row.get("ctime"))) >= start]
         return max(rows, key=lambda row: int(_dec(row.get("mtime")))) if rows else None
 

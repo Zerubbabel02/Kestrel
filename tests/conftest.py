@@ -191,8 +191,12 @@ class FakeExchange:
     """Stands in for the signed half of fapi.bitunix.com: one futures account.
 
     It holds orders, positions, TP/SL orders and the position history, and
-    answers the endpoints the live broker uses, shaped like the examples in
-    Bitunix's API docs. Like Bitunix, it refuses a request whose signature is
+    answers the endpoints the live broker uses. Its answers are shaped like the
+    real ones seen on the first live test (16 Nov 2026,
+    tests/fixtures/bitunix/live_first_test.json) where those differ from the
+    docs: a position's side is BUY or SELL, times are text, fees on positions
+    are negative, and the TP and the SL sent with an order come back as two
+    separate TP/SL rows, each with the other price empty. Like Bitunix, it refuses a request whose signature is
     wrong, whose timestamp is more than a minute off, or whose JSON body has
     spaces in it. The signature is checked here from the docs' recipe, not with
     Kestrel's own `sign`, so a mistake there cannot hide.
@@ -339,7 +343,7 @@ class FakeExchange:
         rows = [row for row in self.history
                 if params.get("symbol") in (None, row["symbol"])
                 and params.get("positionId") in (None, row["positionId"])
-                and int(params.get("startTime", 0)) <= row["ctime"]]
+                and int(params.get("startTime", 0)) <= int(row["ctime"])]
         return self._ok({"positionList": rows, "total": len(rows)})
 
     def _place_order(self, data):
@@ -398,7 +402,7 @@ class FakeExchange:
     def _position_tpsl(self, data):
         if data["positionId"] not in self.positions:
             return self._error(30004, "Position not exist")
-        if any(order["positionId"] == data["positionId"] and order["whole"] for order in self.tpsl.values()):
+        if any(order["positionId"] == data["positionId"] and order.get("whole") for order in self.tpsl.values()):
             return self._error(10002, "Parameter Error")   # a position has one position TP/SL order at most
         self._add_tpsl(data["symbol"], data["positionId"], data.get("tpPrice"), data.get("slPrice"), None, whole=True)
         return self._ok({"orderId": self._next})
@@ -413,14 +417,23 @@ class FakeExchange:
     # ----- what happens on the exchange, moved by the tests ---------------
 
     def _add_tpsl(self, symbol, position_id, tp, sl, qty, *, whole: bool) -> None:
+        """A TP/SL order. One with both prices and no quantity is a position TP/SL (`whole`)."""
         order_id = self._id()
         self.tpsl[order_id] = {
             "id": order_id, "positionId": position_id, "symbol": symbol, "base": symbol.removesuffix("USDT"),
             "quote": "USDT", "tpPrice": tp, "tpStopType": "LAST_PRICE", "slPrice": sl, "slStopType": "MARK_PRICE",
-            "tpOrderType": "MARKET", "slOrderType": "MARKET",
+            "tpOrderType": "MARKET" if tp else None, "tpOrderPrice": None,
+            "slOrderType": "MARKET" if sl else None, "slOrderPrice": None,
             "tpQty": None if whole or tp is None else qty, "slQty": None if whole or sl is None else qty,
             "whole": whole,
         }
+
+    def _attach(self, symbol, position_id, tp, sl, qty) -> None:
+        """The TP and SL sent with an order, as Bitunix keeps them: two rows, one for each."""
+        if tp:
+            self._add_tpsl(symbol, position_id, tp, None, qty, whole=False)
+        if sl:
+            self._add_tpsl(symbol, position_id, None, sl, qty, whole=False)
 
     def fill_order(self, order_id: str, qty: D | None = None) -> None:
         """Fill a waiting order, all of what is left or `qty` of it, at its limit price (or the last price)."""
@@ -428,11 +441,11 @@ class FakeExchange:
         left = D(order["qty"]) - D(order["tradeQty"])
         qty = left if qty is None else min(D(qty), left)
         price = D(order["price"]) if order["price"] else self.price(order["symbol"])
-        side = "LONG" if order["side"] == "BUY" else "SHORT"
+        side = order["side"]                        # BUY or SELL, as the real API writes a position's side
         leverage = self.leverages.get(order["symbol"], 10)
         fee = qty * price * self.FEE
         order["tradeQty"] = str(D(order["tradeQty"]) + qty)
-        order["fee"] = str(D(order["fee"]) + fee)
+        order["fee"] = str(D(order["fee"]) - fee)   # written as a cost, like the position's fee
         order["status"] = "FILLED" if D(order["tradeQty"]) >= D(order["qty"]) else "PART_FILLED"
         position = next((p for p in self.positions.values() if p["symbol"] == order["symbol"] and p["side"] == side),
                         None)
@@ -441,32 +454,32 @@ class FakeExchange:
                         "side": side, "positionMode": self.position_mode, "marginMode": "ISOLATION",
                         "leverage": leverage, "fee": "0", "funding": "0", "realizedPNL": "0", "margin": "0",
                         "unrealizedPNL": "0", "liqPrice": "0", "marginRate": "0", "avgOpenPrice": "0",
-                        "ctime": self._ms(), "mtime": self._ms()}
+                        "ctime": str(self._ms()), "mtime": str(self._ms()), "subAccountId": "1"}
             self.positions[position["positionId"]] = position
         value = D(position["entryValue"]) + qty * price
         total = D(position["qty"]) + qty
+        paid = D(position["fee"]) - fee             # negative: what the position has paid in fees so far
         position.update(qty=str(total), entryValue=str(value), avgOpenPrice=str(value / total),
-                        margin=str(value / leverage), fee=str(D(position["fee"]) + fee),
-                        liqPrice=str((value / total) * (1 - D(1) / leverage) if side == "LONG"
+                        margin=str(value / leverage), fee=str(paid), realizedPNL=str(paid),
+                        liqPrice=str((value / total) * (1 - D(1) / leverage) if side == "BUY"
                                      else (value / total) * (1 + D(1) / leverage)))
         self.available -= qty * price / leverage + fee
-        if self.attach and (order["tpPrice"] or order["slPrice"]):
-            self._add_tpsl(order["symbol"], position["positionId"], order["tpPrice"], order["slPrice"], str(qty),
-                           whole=False)
+        if self.attach:
+            self._attach(order["symbol"], position["positionId"], order["tpPrice"], order["slPrice"], str(qty))
 
     def close_position(self, position_id: str, price: D, *, liquidated: bool = False, funding: D = D(0)) -> None:
         """The position closes at `price` (a TP or SL that triggered, a flash close, a liquidation)."""
         position = self.positions.pop(position_id)
         qty, entry = D(position["qty"]), D(position["avgOpenPrice"])
-        sign = 1 if position["side"] == "LONG" else -1
+        sign = 1 if position["side"] == "BUY" else -1
         exit_fee = D(0) if liquidated else qty * price * self.FEE
         realized = -D(position["margin"]) if liquidated else (price - entry) * qty * sign
         self.history.append({
             "positionId": position_id, "symbol": position["symbol"], "maxQty": str(qty), "entryPrice": str(entry),
             "closePrice": str(price), "liqQty": str(qty) if liquidated else "0", "side": position["side"],
             "marginMode": "ISOLATION", "positionMode": position["positionMode"], "leverage": position["leverage"],
-            "fee": str(D(position["fee"]) + exit_fee), "funding": str(funding), "realizedPNL": str(realized),
-            "liqPrice": position["liqPrice"], "ctime": position["ctime"], "mtime": self._ms(),
+            "fee": str(D(position["fee"]) - exit_fee), "funding": str(funding), "realizedPNL": str(realized),
+            "liqPrice": position["liqPrice"], "ctime": position["ctime"], "mtime": str(self._ms()),
         })
         self.available += D(position["margin"]) + realized - exit_fee + funding
         self.tpsl = {key: order for key, order in self.tpsl.items() if order["positionId"] != position_id}

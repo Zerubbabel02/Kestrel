@@ -14,6 +14,7 @@ margin), and the entry fee is 0.0144 USDT.
 """
 
 import io
+import json
 import re
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
@@ -47,7 +48,7 @@ from kestrel.picture import NightPicture, ResultPicture, SignalPicture, StatusPi
 from kestrel.risk import assess, load_account
 from kestrel.store import Store
 
-from conftest import SAMPLES, Clock, FakeExchange, FakeTelegram, check_telegram_html
+from conftest import FIXTURES, SAMPLES, Clock, FakeExchange, FakeTelegram, check_telegram_html
 
 OWNER, STRANGER = 42, 99
 START = datetime(2026, 11, 14, 12, 0, tzinfo=timezone.utc)   # 13:00 on the owner's clock (Africa/Lagos)
@@ -1502,6 +1503,62 @@ async def test_after_a_restart_the_bot_is_in_paper_mode_and_still_looks_after_li
             assert phone.buttons(card) == []                # the card shows the closed trade
             assert isinstance(env.pictures[-1].picture, ResultPicture)
             assert exchange.positions == {}
+        finally:
+            await control.stop()
+            await client.close()
+
+
+async def test_card_4_of_the_first_live_test_shows_the_open_trade_after_the_fix(tmp_path, bitunix, exchange):
+    """The first live test (16 Nov 2026): the order filled, but the card stayed on "Waiting for Bitunix to
+    confirm the fill", because Bitunix wrote the position's side as BUY. After the fix and a restart in
+    paper mode the card is the open trade, with Refresh and Close now, and nothing else was placed."""
+    first = json.loads((FIXTURES / "live_first_test.json").read_text(encoding="utf-8"))
+    bitunix.pairs.append(first["trading_pair"])
+    bitunix.tiers["XRPUSDT"] = first["tiers"]
+    bitunix.prices["XRPUSDT"] = "0.9612"
+    exchange.position_mode = "HEDGE"
+    async with chat(tmp_path, bitunix, exchange=exchange) as env:
+        await env.phone.send("/live confirm")
+        await env.phone.send("/trade XRP long entry cmp lev 2 amt 1")
+        assert env.phone.row("TP").startswith("1.1534") and env.phone.row("SL").startswith("0.8651")
+        card = env.phone.card
+        exchange.fill = "none"                         # as on the day: the fill is not matched while Approve waits
+        await env.phone.tap("Approve")
+        assert "Waiting for Bitunix to confirm the fill" in env.phone.text(card)
+        assert env.phone.buttons(card) == [["✋ Cancel order"]]
+        [trade] = await env.live.positions()
+        # Bitunix as it was then: the order filled, and the position and its TP and SL as Bitunix answered.
+        exchange.orders[trade.order_id].update(status="FILLED", tradeQty="2", fee="-0.00115356")
+        exchange.positions = {row["positionId"]: dict(row) for row in first["pending_positions"]}
+        exchange.tpsl = {row["id"]: dict(row) for row in first["pending_tpsl"]}
+        await env.phone.send("/paper")
+        asked = len(exchange.requests)
+
+        # update.sh restarts the bot: a new bot and a new live broker, on the same database and chat.
+        client = BitunixClient(FakeExchange.API_KEY, FakeExchange.SECRET, client=exchange.client())
+        live = LiveBroker(env.store, env.market, client, env.clock)
+        control = ControlBot(token="123456:TEST", owner_id=OWNER, store=env.store, market=env.market,
+                             broker=env.broker, live=live, live_enabled=True, session=env.telegram,
+                             clock=env.clock, renderer=env.quick)
+        phone = Phone(control, env.telegram, env.clock)
+        await control.start()
+        try:
+            await live.check(startup=True)             # the watcher's first look
+            assert [path for method, path, _ in exchange.requests[asked:] if method == "POST"] == []   # no SL, no close
+            assert phone.buttons(card) == OPEN_BUTTONS and "📈 <b>Open</b>" in phone.text(card)
+            rows = phone.rows(card)
+            assert (rows["Entry"], rows["TP"], rows["SL"]) == ("0.9613", "1.1534", "0.8651")
+            assert ("✅ <b>Order filled</b> at 0.9613: XRP/USDT LONG is open. The TP and SL are in place."
+                    in env.telegram.texts)
+            assert env.telegram.last == ("🔎 <b>Live trades checked against Bitunix</b>\n"
+                                         "• XRPUSDT LONG: open on Bitunix, its stop loss is in place.")
+            assert not any("did not open" in text for text in env.telegram.texts)
+
+            bitunix.prices["XRPUSDT"] = "0.96"         # and Close now works on it, in paper mode
+            await phone.tap("Close now", card)
+            await phone.tap("Yes, close it", env.telegram.sent[-1])
+            assert exchange.sent(live_module.FLASH_CLOSE_PATH) == [{"positionId": "2226648834554673980"}]
+            assert phone.buttons(card) == [] and isinstance(env.pictures[-1].picture, ResultPicture)
         finally:
             await control.stop()
             await client.close()

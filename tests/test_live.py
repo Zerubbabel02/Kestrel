@@ -9,7 +9,9 @@ USDT position, 4.8 USDT of margin), with TP 2100 and SL 1900. Bitunix's fee
 in the fake is 0.06%, so the entry fee is 0.0144 USDT.
 """
 
+import copy
 import hashlib
+import json
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal as D
@@ -19,14 +21,23 @@ import pytest
 
 from kestrel.brokers import bitunix as live
 from kestrel.brokers.base import BrokerError
-from kestrel.brokers.bitunix import BitunixClient, BitunixError, LiveBroker, body_text, covers, query_text, sign
+from kestrel.brokers.bitunix import (
+    BitunixClient,
+    BitunixError,
+    LiveBroker,
+    body_text,
+    covers,
+    query_text,
+    side_name,
+    sign,
+)
 from kestrel.market import Market
 from kestrel.models import Book, Direction, EntryKind, ExitReason, Trade, TradeStatus, plan_record
 from kestrel.parser import parse_post
 from kestrel.risk import Account, assess
 from kestrel.store import Store
 
-from conftest import Clock, FakeExchange
+from conftest import FIXTURES, Clock, FakeExchange
 
 START = datetime(2026, 11, 14, 12, 0, tzinfo=timezone.utc)
 ETH = "ETH long entry cmp tp 2100 sl 1900 lev 5"
@@ -504,6 +515,123 @@ async def test_a_position_kestrel_did_not_open_is_reported_once(tmp_path, bituni
         await env.broker.check()
         assert env.alerts == ["ℹ️ Bitunix holds a position Kestrel did not open: BTCUSDT SHORT 0.001. Kestrel "
                               "leaves it alone. Make sure it has a stop loss in the Bitunix app."]
+
+
+# --------------------------------------------------------------------------
+# The first live test (16 Nov 2026), with Bitunix's real answers
+# --------------------------------------------------------------------------
+
+FIRST_TEST = json.loads((FIXTURES / "live_first_test.json").read_text(encoding="utf-8"))
+FIRST_POSITION = "2226648834554673980"
+FILLED_AT = datetime(2026, 11, 16, 15, 0, 33, tzinfo=timezone.utc)   # the position's ctime, 1794841233000
+
+
+def real(name: str):
+    """A fresh copy of one of the real answers in tests/fixtures/bitunix/live_first_test.json."""
+    return copy.deepcopy(FIRST_TEST[name])
+
+
+def as_on_the_first_test(bitunix, exchange) -> None:
+    """The fakes as Bitunix stood after trade 5 filled: XRPUSDT listed, the account in hedge mode,
+    the position (side "BUY") and its TP and SL as two rows."""
+    bitunix.pairs.append(real("trading_pair"))
+    bitunix.tiers["XRPUSDT"] = real("tiers")
+    bitunix.prices["XRPUSDT"] = "0.9612"
+    exchange.position_mode = "HEDGE"
+    exchange.margin_modes["XRPUSDT"], exchange.leverages["XRPUSDT"] = "ISOLATION", 2
+    exchange.positions = {row["positionId"]: row for row in real("pending_positions")}
+    exchange.tpsl = {row["id"]: row for row in real("pending_tpsl")}
+    # The real order detail was not recorded: this one follows the docs, with the order's real IDs and fill.
+    exchange.orders[FIRST_TEST["order_id"]] = {
+        "orderId": FIRST_TEST["order_id"], "clientId": FIRST_TEST["client_id"], "symbol": "XRPUSDT",
+        "qty": "2", "tradeQty": "2", "price": None, "side": "BUY", "orderType": "MARKET", "status": "FILLED",
+        "fee": "-0.00115356", "leverage": 2, "tpPrice": "1.1534", "slPrice": "0.8651",
+    }
+
+
+async def trade_5(env) -> Trade:
+    """Trade 5 as the bot left it on the day: the order sent and filled, its position never matched."""
+    return await env.store.add_trade(Trade(
+        id=0, signal_id=None, book=Book.OWNER, mode="live", status=TradeStatus.PENDING, pair="XRPUSDT",
+        direction=Direction.LONG, leverage=2, quantity=D("2.0"), entry_kind=EntryKind.MARKET, limit_price=None,
+        take_profit=D("1.1534"), stop_loss=D("0.8651"), mmr=D("0.005"), margin=D("0.9612"),
+        created_at=FILLED_AT, checked_at=FILLED_AT, expires_at=FILLED_AT + timedelta(minutes=1),
+        plan={"quantity": "2.0"}, client_id=FIRST_TEST["client_id"], order_id=FIRST_TEST["order_id"],
+    ))
+
+
+def test_bitunix_buy_and_sell_are_read_as_long_and_short():
+    assert [side_name(word) for word in ("BUY", "SELL", "LONG", "SHORT", "buy ", None)] == [
+        "LONG", "SHORT", "LONG", "SHORT", "LONG", ""]
+
+
+def test_the_tp_and_sl_bitunix_keeps_as_two_rows_both_count():
+    rows = real("pending_tpsl")                      # the TP row has no SL price, the SL row no TP price
+    assert covers(rows, "sl", D(2)) and covers(rows, "tp", D(2))
+    assert not covers(rows, "sl", D(3))              # they cover the 2 XRP, not more
+    assert not covers([rows[0]], "sl", D(2))         # the TP row alone is no stop loss
+    assert not covers([rows[1]], "tp", D(2))
+
+
+async def test_the_real_position_is_read_as_a_long(tmp_path, bitunix, exchange):
+    as_on_the_first_test(bitunix, exchange)
+    async with account(tmp_path, bitunix, exchange) as env:
+        [position] = await env.broker.bitunix_positions("XRPUSDT")
+        assert (position.id, position.symbol, position.side, position.qty) == (FIRST_POSITION, "XRPUSDT", "LONG", D(2))
+        assert (position.entry, position.margin, position.liquidation) == (D("0.9613"), D("0.96247636"), D("0.485"))
+        assert position.opened_at == FILLED_AT
+
+
+async def test_trade_5_is_adopted_with_its_tp_and_sl_and_nothing_is_placed_or_closed(tmp_path, bitunix, exchange):
+    """The fix for the first live test: Kestrel takes the "BUY" position as its own trade 5, sees the
+    TP 1.1534 and the SL 0.8651 on Bitunix, and places no second SL and closes nothing."""
+    as_on_the_first_test(bitunix, exchange)
+    async with account(tmp_path, bitunix, exchange) as env:
+        env.clock.now = datetime(2026, 11, 16, 15, 5, tzinfo=timezone.utc)
+        stuck = await trade_5(env)
+        told, alerts = [], []
+        restarted = new_broker(env.store, env.market, env.client, env.clock, told, alerts)   # after update.sh
+
+        [opened] = await restarted.check(startup=True)
+        assert opened.id == stuck.id and opened.status is TradeStatus.OPEN
+        assert (opened.position_id, opened.quantity, opened.fill_price) == (FIRST_POSITION, D(2), D("0.9613"))
+        assert (opened.margin, opened.liquidation_price, opened.entry_fee) == (
+            D("0.962476"), D("0.485"), D("0.001154"))
+        assert (opened.take_profit, opened.stop_loss, opened.opened_at) == (D("1.1534"), D("0.8651"), FILLED_AT)
+        assert told == [opened]
+        assert alerts == ["🔎 <b>Live trades checked against Bitunix</b>\n"
+                          "• XRPUSDT LONG: open on Bitunix, its stop loss is in place."]   # and no "did not open"
+        assert [path for method, path, _ in exchange.requests if method == "POST"] == []   # no second SL, no close
+        assert sorted(exchange.tpsl) == ["5267339600204606404", "7336969927042285941"]   # the two rows, untouched
+
+        assert await restarted.check() == []             # from then on it simply stays open
+        assert [method for method, _, _ in exchange.requests].count("POST") == 0 and len(alerts) == 1
+
+
+async def test_an_order_that_has_filled_all_of_it_is_done_whatever_its_status_says(tmp_path, bitunix, exchange):
+    # The real order detail of trade 5 was not recorded. Should Bitunix still call it NEW once all of
+    # it has filled, the trade is adopted all the same.
+    as_on_the_first_test(bitunix, exchange)
+    exchange.orders[FIRST_TEST["order_id"]]["status"] = "NEW"
+    async with account(tmp_path, bitunix, exchange) as env:
+        env.clock.now = datetime(2026, 11, 16, 15, 5, tzinfo=timezone.utc)
+        await trade_5(env)
+        [opened] = await env.broker.check(startup=True)
+        assert opened.status is TradeStatus.OPEN and opened.position_id == FIRST_POSITION
+        assert exchange.sent(live.CANCEL_ORDERS_PATH) == []     # a filled order is not cancelled
+
+
+async def test_trade_5_can_then_be_closed(tmp_path, bitunix, exchange):
+    as_on_the_first_test(bitunix, exchange)
+    async with account(tmp_path, bitunix, exchange) as env:
+        env.clock.now = datetime(2026, 11, 16, 15, 5, tzinfo=timezone.utc)
+        await trade_5(env)
+        await env.broker.check(startup=True)
+        bitunix.prices["XRPUSDT"] = "0.96"
+        done = await env.broker.close("XRPUSDT")
+        assert exchange.sent(live.FLASH_CLOSE_PATH) == [{"positionId": FIRST_POSITION}]
+        assert done.status is TradeStatus.CLOSED and done.exit_reason is ExitReason.MANUAL
+        assert done.exit_price == D("0.96")
 
 
 async def test_nothing_is_asked_of_bitunix_while_no_live_trade_runs(tmp_path, bitunix, exchange):
