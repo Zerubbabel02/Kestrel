@@ -30,8 +30,9 @@ lose a message: the same caption is then sent as plain text.
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 from decimal import Decimal, InvalidOperation
@@ -91,9 +92,12 @@ from .cards import (
     trade_caption,
     tree,
     untradable,
+    update_buttons,
+    update_results,
     visible_length,
     why_text,
     window_hours,
+    with_results,
 )
 from .config import SETTINGS, setting_text
 from .market import MarketError
@@ -178,13 +182,22 @@ def apply_edit(edits: Edits, field: str, text: str) -> Edits:
 
     `field` is the button's name: amount, leverage, entry, tp or sl.
     `reset` takes the owner's edit away again, so the card goes back to the
-    signal's own value or the default. Raises ValueError, with a sentence fit
+    signal's own value or the default. A TP may also be a profit % of the
+    margin ("600%"), kept as that %. Raises ValueError, with a sentence fit
     to show the owner, when the text is not a usable value.
     """
     name = _EDIT_NAMES[field]
     text = text.strip().lower()
     if text == "reset":
-        return replace(edits, **{name: None})
+        return replace(edits, **{name: None}, **({"tp_pct": None} if field == "tp" else {}))
+    if field == "tp" and text.endswith("%"):
+        try:
+            pct = Decimal(text.removesuffix("%").strip().removeprefix("+"))
+        except InvalidOperation:
+            pct = None
+        if pct is None or not pct.is_finite() or pct <= 0:
+            raise ValueError("That is not a profit % above zero, like 600%.")
+        return replace(edits, take_profit=None, tp_pct=pct)
     if field == "entry" and text in ("market", "cmp", "now", "mkt"):
         return replace(edits, entry=EntryKind.MARKET)
     if field == "leverage":
@@ -199,9 +212,10 @@ def apply_edit(edits: Edits, field: str, text: str) -> Edits:
     except InvalidOperation:
         value = None
     if value is None or not value.is_finite() or value <= 0:
-        wanted = "a number above zero, or market" if field == "entry" else "a number above zero"
+        wanted = {"entry": "a number above zero, or market",
+                  "tp": "a price above zero, or a profit % like 600%"}.get(field, "a number above zero")
         raise ValueError(f"That is not {wanted}.")
-    return replace(edits, **{name: value})
+    return replace(edits, **{name: value}, **({"tp_pct": None} if field == "tp" else {}))
 
 
 @dataclass(frozen=True)
@@ -464,6 +478,47 @@ class ControlBot:
     async def say(self, text: str, **options) -> Message:
         """Send the owner a message. The bot never writes to anyone else."""
         return await self.bot.send_message(self._owner, text, **options)
+
+    async def forward_update(self, text: str, trade_ids: Sequence[int] = ()) -> Message:
+        """An update post about open trades, passed on to the owner.
+
+        For the owner's own trades among them it adds where each stands now,
+        with 🔄 Refresh and ✋ Close now (which asks first, as on the card).
+        What the refresh needs is kept in the state table under the message.
+        """
+        if not trade_ids:
+            return await self.say(text)
+        trades = await self._trades(trade_ids)
+        message = await self._send(with_results(text, await self._results(trades)), update_buttons(trades))
+        await self.store.set_state(f"update:{message.message_id}",
+                                   json.dumps({"text": text, "trades": list(trade_ids)}))
+        return message
+
+    async def _trades(self, trade_ids: Sequence[int]) -> list[Trade]:
+        trades = [await self.store.get_trade(trade_id) for trade_id in trade_ids]
+        return [trade for trade in trades if trade is not None and trade.book is Book.OWNER]
+
+    async def _results(self, trades: Sequence[Trade]) -> list[str]:
+        """Each trade's result so far, at the live price."""
+        pairs = [trade.pair for trade in trades if trade.status is TradeStatus.OPEN]
+        try:
+            prices = await self.market.prices(pairs) if pairs else {}
+        except MarketError:
+            prices = {}
+        return update_results(trades, prices, self.store.settings["PAPER_TAKER_FEE"])
+
+    async def _tap_update(self, query: CallbackQuery, action: str, rest: str) -> None:
+        """🔄 Refresh under an update post: the owner's results again, at the live price."""
+        saved = await self.store.get_state(f"update:{query.message.message_id}") if query.message else None
+        if saved is None:
+            await self._answer(query, "This message can no longer be refreshed. /positions shows your trades.",
+                               alert=True)
+            return
+        data = json.loads(saved)
+        trades = await self._trades(data["trades"])
+        await self._edit(query.message.chat.id, query.message.message_id, False,
+                         with_results(data["text"], await self._results(trades)), update_buttons(trades))
+        await self._answer(query, "Updated.")
 
     async def _broker_alert(self, text: str) -> None:
         """Something the live broker needs the owner to see now (a missing stop loss, a stray position)."""
@@ -827,6 +882,7 @@ class ControlBot:
             "closeyes": self._tap_close_yes, "closeno": self._tap_close_no, "share": self._tap_share,
             "pic": self._tap_picture, "again": self._tap_picture, "delete": self._tap_delete,
             "stats": self._tap_stats, "go": self._tap_home, "status": self._tap_status,
+            "upd": self._tap_update,
         }
         handler = handlers.get(action)
         if handler is None:
@@ -873,7 +929,7 @@ class ControlBot:
         if isinstance(self._question, _EditQuestion):
             await self._retire_prompt(self._question)
         look = await self._look(card)   # for the value it has now, and the price
-        text, keep = edit_prompt(field, look.record, look.result, card.edits)
+        text, keep = edit_prompt(field, look.record, look.result, card.edits, self.store.settings)
         prompt = await self.reply_to_card(card, text, [[Button(keep, f"keep:{card.id}")]])
         self._question = _EditQuestion(card.id, field, prompt.message_id)
 
@@ -1086,7 +1142,7 @@ class ControlBot:
         log.info("Card %d edited: %s = %s", card.id, question.field, text.strip())
         card = await self._show(look, new_picture=question.field == "entry")   # the picture says market or limit
         await self.reply_to_card(card, edit_done(question.field, look.result,
-                                                 reset=text.strip().lower() == "reset"))
+                                                 reset=text.strip().lower() == "reset", edits=edits))
 
     async def _tap_keep(self, query: CallbackQuery, action: str, rest: str) -> None:
         """↩️ Keep on an edit question: like /cancel, nothing changes. The question goes away."""

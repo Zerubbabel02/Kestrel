@@ -203,6 +203,10 @@ class Edits:
     entry: Decimal | EntryKind | None = None   # a price, or EntryKind.MARKET
     take_profit: Decimal | None = None
     stop_loss: Decimal | None = None
+    # A take profit typed as a profit % of the margin (of the price with PCT_BASIS=price), 600 for 600%.
+    # Kept as the percentage, so it still means 600% after the leverage or the amount changes.
+    # At most one of take_profit and tp_pct is set.
+    tp_pct: Decimal | None = None
 
 
 @dataclass(frozen=True)

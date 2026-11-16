@@ -77,7 +77,7 @@ async def test_setting_is_saved_and_survives_a_restart(tmp_path):
 async def test_invalid_setting_is_refused_and_nothing_changes(tmp_path):
     async with await Store.open(tmp_path / "t.db") as store:
         with pytest.raises(ValueError, match="MAX_LEVERAGE"):
-            await store.set_setting("MAX_LEVERAGE", "0")
+            await store.set_setting("MAX_LEVERAGE", "-1")
         with pytest.raises(ValueError, match="Unknown setting"):
             await store.set_setting("NOPE", "1")
         assert store.settings["MAX_LEVERAGE"] == 5

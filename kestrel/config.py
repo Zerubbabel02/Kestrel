@@ -198,7 +198,9 @@ SETTINGS: dict[str, Setting] = {
                     locked=True),
     "DEFAULT_AMOUNT_USDT": Setting("5", _decimal(above="0"), "Margin per trade, in USDT."),
     "NIGHT_AMOUNT_USDT": Setting("5", _decimal(above="0"), "Margin per night auto trade, in USDT."),
-    "MAX_LEVERAGE": Setting("5", _integer(1, 200), "Higher signal leverage is cut to this."),
+    "MAX_LEVERAGE": Setting("5", _integer(0, 200),
+                            "Higher leverage is cut to this. 0: no cap of your own, only Bitunix's maximum "
+                            "for the pair."),
     "DEFAULT_LEVERAGE": Setting("5", _integer(1, 200), "Leverage used when a signal states none."),
     "DEFAULT_SL_PCT": Setting("20", _decimal(above="0", below="100"),
                               "Stop loss used when the signal has no usable one, in percent."),

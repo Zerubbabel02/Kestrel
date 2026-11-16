@@ -124,6 +124,7 @@ def test_every_default_survives_a_round_trip():
 
 @pytest.mark.parametrize("key, text, expected", [
     ("max_leverage", "10", 10),
+    ("MAX_LEVERAGE", "0", 0),       # no cap of the owner's: only the pair's maximum
     ("DEFAULT_AMOUNT_USDT", " 7.5 ", D("7.5")),
     ("AUTO_ENABLED", "on", True),
     ("AUTO_ENABLED", "OFF", False),
@@ -137,7 +138,8 @@ def test_valid_values(key, text, expected):
 
 
 @pytest.mark.parametrize("key, text", [
-    ("MAX_LEVERAGE", "0"),
+    ("MAX_LEVERAGE", "-1"),
+    ("MAX_LEVERAGE", "201"),
     ("MAX_LEVERAGE", "5.5"),
     ("MAX_LEVERAGE", "lots"),
     ("DEFAULT_AMOUNT_USDT", "0"),

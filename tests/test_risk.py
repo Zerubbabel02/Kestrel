@@ -237,6 +237,22 @@ def test_an_edited_leverage_wins_but_is_still_capped():
     assert p.leverage == 5 and change(p, "leverage").original == 40
 
 
+def test_with_max_leverage_0_the_post_leverage_is_used_up_to_the_pair_maximum():
+    p = plan(signal(leverage=40), MAX_LEVERAGE=0)                 # no cap of the owner's
+    assert p.leverage == 40 and p.sources["leverage"] is Source.SIGNAL and change(p, "leverage") is None
+    p = plan(signal(leverage=75), MAX_LEVERAGE=0)                 # the pair allows 50x
+    assert p.leverage == 50 and change(p, "leverage").reason == "Bitunix allows at most 50x on TESTUSDT"
+    p = plan(signal(leverage=5), edits=Edits(leverage=45), MAX_LEVERAGE=0)   # a typed leverage too
+    assert p.leverage == 45 and p.sources["leverage"] is Source.EDITED
+
+
+def test_with_max_leverage_0_a_too_wide_default_sl_is_still_pulled_in():
+    # 60% of the amount at 45x is a 1.33% move, but liquidation is only about 0.73% away.
+    p = plan(signal(leverage=45), MAX_LEVERAGE=0, DEFAULT_SL_PCT=D("60"))
+    assert "default_sl_clamped" in codes(p.findings)
+    assert p.stop_loss > p.liquidation_price
+
+
 def test_a_position_too_big_for_its_tier_is_refused():
     small_tiers = (Tier(D("0"), D("100"), 50, D("0.015")), Tier(D("100"), D("1000"), 3, D("0.1")))
     p = plan(signal(leverage=5), tiers=small_tiers, DEFAULT_AMOUNT_USDT=D("50"))   # a 250 USDT position
@@ -506,6 +522,13 @@ def test_a_default_sl_past_liquidation_is_reported():
     assert check_settings(settings_with(DEFAULT_SL_PCT=D("95"))) != []   # 95% of the amount is too wide as well
 
 
+def test_without_a_leverage_cap_of_my_own_only_the_default_leverage_is_checked():
+    assert check_settings(settings_with(MAX_LEVERAGE=0)) == []
+    assert check_settings(settings_with(MAX_LEVERAGE=0, DEFAULT_LEVERAGE=10)) == []   # nothing to cut it to
+    problems = check_settings(settings_with(MAX_LEVERAGE=0, DEFAULT_LEVERAGE=50, DEFAULT_SL_PCT=D("40")))
+    assert len(problems) == 1 and "DEFAULT_SL_PCT (40%) is too wide at 50x" in problems[0]
+
+
 def test_other_setting_clashes_are_reported():
     assert "DEFAULT_LEVERAGE" in check_settings(settings_with(DEFAULT_LEVERAGE=10))[0]
     assert "DEFAULT_TP_PCT" in check_settings(settings_with(DEFAULT_TP_PCT=D("400")))[0]
@@ -668,3 +691,69 @@ async def test_assess_can_be_asked_what_if(bitunix):
         ake = Signal("AKEUSDT", LONG, leverage=5)
         result = await assess(ake, settings=settings_with(), market=market, account=RICH, price=D("0.00263"))
         assert result.plan.entry_price == D("0.00263")
+
+
+# --------------------------------------------------------------------------
+# The post's SL, when it only fits at a lower leverage
+# --------------------------------------------------------------------------
+
+def notes(plan_):
+    return [finding.message for finding in plan_.findings if finding.severity is Severity.NOTE]
+
+
+def test_a_post_sl_beyond_liquidation_says_up_to_which_leverage_it_fits():
+    # SL 0.85 is 15% below the entry. At 10x liquidation is about 8.6% away; at 5x it is 18.8% away,
+    # and 15% is inside that with the 10% buffer to spare (16.9%). At 6x it is not (13.9%).
+    p = plan(signal(leverage=10, stop_loss=D("0.85")), MAX_LEVERAGE=20)
+    assert change(p, "sl").code == "liquidation" and p.sources["sl"] is Source.DEFAULT
+    assert "The post's SL fits at up to 5x." in notes(p)
+    assert plan(signal(leverage=5, stop_loss=D("0.85"))).stop_loss == D("0.85")   # and at 5x it is used
+
+
+def test_a_post_sl_inside_the_buffer_says_it_too():
+    p = plan(signal(leverage=6, stop_loss=D("0.855")), MAX_LEVERAGE=20)   # 14.5%: past the 13.9% at 6x
+    assert change(p, "sl").code == "buffer" and "The post's SL fits at up to 5x." in notes(p)
+
+
+def test_a_manual_trade_says_your_trades_sl():
+    p = plan(signal(leverage=10, stop_loss=D("0.85")), manual=True, MAX_LEVERAGE=20)
+    assert "Your trade's SL fits at up to 5x." in notes(p)
+
+
+def test_no_leverage_line_for_an_sl_on_the_wrong_side_or_one_you_typed():
+    assert not any("fits at up to" in note for note in notes(plan(signal(stop_loss=D("1.1")))))
+    typed = plan(signal(leverage=10), edits=Edits(stop_loss=D("0.85")), MAX_LEVERAGE=20)
+    assert not any("fits at up to" in note for note in notes(typed))
+
+
+# --------------------------------------------------------------------------
+# A take profit typed as a profit % of the margin
+# --------------------------------------------------------------------------
+
+def test_a_tp_typed_as_a_profit_percent_stays_that_percent():
+    p = plan(signal(leverage=5), edits=Edits(tp_pct=D("600")), **NO_FEE)
+    assert p.take_profit == D("2.2") and p.sources["tp"] is Source.EDITED   # 600% at 5x is a 120% move
+    assert p.gain_at_tp / p.margin * 100 == D("600")
+    p = plan(signal(leverage=5), edits=Edits(tp_pct=D("600"), leverage=10), MAX_LEVERAGE=20, **NO_FEE)
+    assert p.take_profit == D("1.6") and p.gain_at_tp / p.margin * 100 == D("600")   # still 600%, at 10x
+    p = plan(signal(leverage=5), edits=Edits(tp_pct=D("600"), amount=D("20")), **NO_FEE)
+    assert p.take_profit == D("2.2")                                         # the amount does not move it
+
+
+def test_a_tp_percent_follows_pct_basis_and_a_short_goes_down():
+    assert plan(edits=Edits(tp_pct=D("20")), PCT_BASIS="price").take_profit == D("1.2")
+    assert plan(signal(SHORT, leverage=5), edits=Edits(tp_pct=D("50")), **NO_FEE).take_profit == D("0.9")
+
+
+def test_a_tp_percent_a_short_cannot_make_is_refused():
+    edits = Edits(tp_pct=D("600"))                     # a 120% fall at 5x: below zero
+    p = plan(signal(SHORT, leverage=5), edits=edits)
+    assert p.sources["tp"] is Source.DEFAULT
+    [refused] = check_edits(p, edits)
+    assert refused.message == ("Your take profit (600%) cannot be used: a short cannot make 600% at 5x: the "
+                               "price would have to fall to zero or below. Tap TP to send another.")
+
+
+def test_max_tp_pct_0_keeps_the_post_tp_however_far():
+    p = plan(signal(take_profits=(D("400"),)), MAX_TP_PCT=D("0"))
+    assert p.take_profit == D("400") and p.sources["tp"] is Source.SIGNAL

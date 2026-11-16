@@ -191,8 +191,8 @@ def test_the_jct_card_is_the_design_line_for_line():
         "<code>├ Lev    </code>5x <i>(post 6x)</i> ✱",
         "<code>└ Size   </code>5 USDT · 25 USDT position",
         "⚖️ <b>Risk</b>",
-        "<code>├ At SL  </code>−1.02 USDT",
-        "<code>├ At TP  </code>+1.97 USDT",
+        "<code>├ At SL  </code>−1.02 USDT (−20.4%)",
+        "<code>├ At TP  </code>+1.97 USDT (+39.4%)",
         "<code>└ Liq    </code>≈ 0.001707",
         "<i>✱ changed by your limits · now 0.002091, up 1.95% since the post</i>",
         "⏳ Edit anything below, then Approve. Open until 14:13.",
@@ -445,9 +445,10 @@ def test_the_edit_prompt_is_the_design():
     text, keep = edit_prompt("tp", jct_record(), jct_result(), Edits())
     assert text.splitlines() == [
         "🎯 <b>New take profit</b> · JCT/USDT LONG",
-        "<code>├ Now    </code>0.002258 <i>(Kestrel default)</i>",
+        "<code>├ Now    </code>0.002258 (+39.93%) <i>(Kestrel default)</i>",   # % of the 5 USDT margin, at 5x
+        "<code>├ Post   </code>0.6 (+142,972%)",                               # the post's own TP, and its %
         "<code>└ Price  </code>0.002091",
-        "Send the new price, for example 0.0023",
+        "Send a price (0.0023) or a profit % of the margin (600%)",
     ]
     assert keep == "↩️ Keep 0.002258"
 
@@ -464,7 +465,8 @@ def test_the_edit_prompt_for_each_field():
     edited, _ = edit_prompt("tp", jct_record(), jct_result(), Edits(take_profit=D("0.0023")))
     assert edited.splitlines()[-1] == "Send <code>reset</code> to undo your edit."
     blind, keep = edit_prompt("tp", jct_record(), None, Edits())     # Bitunix could not be reached
-    assert blind.splitlines() == ["🎯 <b>New take profit</b> · JCT/USDT LONG", "Send the new price"]
+    assert blind.splitlines() == ["🎯 <b>New take profit</b> · JCT/USDT LONG",
+                                  "Send a price (0.0023) or a profit % of the margin (600%)"]
     assert keep == "↩️ Keep it as it is"
 
 
@@ -473,11 +475,11 @@ def test_the_answer_to_an_edit_is_the_design():
                     sources={**jct_plan().sources, "tp": Source.EDITED})
     assert edit_done("tp", jct_result(plan)).splitlines() == [
         "✅ <b>TP set to 0.0023</b> (your edit)",
-        "<code>└ At TP  </code>+2.47 USDT",
+        "<code>└ At TP  </code>+2.47 USDT (+49.4%)",
         "The card above is updated ↑",
     ]
     assert edit_done("sl", jct_result(), reset=True).splitlines()[:2] == [
-        "✅ <b>SL back to 0.002008</b> (Kestrel default)", "<code>└ At SL  </code>−1.02 USDT"]
+        "✅ <b>SL back to 0.002008</b> (Kestrel default)", "<code>└ At SL  </code>−1.02 USDT (−20.4%)"]
     assert edit_done("tp", None) == "✅ <b>TP changed.</b>\nThe card above is updated ↑"
 
 

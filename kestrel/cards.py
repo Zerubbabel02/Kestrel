@@ -53,7 +53,7 @@ from .models import (
     usdt,
 )
 from .picture import CORAL_LABEL, SAFFRON, NightPicture, ResultPicture, SignalPicture, StatusPicture
-from .risk import Assessment, side
+from .risk import Assessment, distance_to_pct, side
 
 POST_LIMIT = 300        # characters of the original post quoted on a card
 UPDATE_POST_LIMIT = 600 # characters of a post quoted in a text message (an update, an edit)
@@ -148,11 +148,28 @@ def pair_name(pair: str) -> str:
 
 
 def money(value: Decimal) -> str:
-    """A result in USDT with its sign and two decimals: '+1.97 USDT', '−1.02 USDT', '0.00 USDT'."""
+    """A result in USDT with its sign and two decimals: '+1.97 USDT', '−1.02 USDT', '+3,431.20 USDT'."""
     cents = value.quantize(Decimal("0.01"))
     if cents == 0:
         return "0.00 USDT"
-    return ("+" if cents > 0 else MINUS) + format(abs(cents), ".2f") + " USDT"
+    return ("+" if cents > 0 else MINUS) + format(abs(cents), ",.2f") + " USDT"
+
+
+def share(value: Decimal) -> str:
+    """A result as a share of the margin, as short as reads well: '+171,566%', '−20%', '+3.89%', '0%'.
+
+    Whole numbers from 100% up; below that, up to two decimals.
+    """
+    rounded = value.quantize(Decimal(1) if abs(value) >= 100 else Decimal("0.01"))
+    if rounded == 0:
+        return "0%"
+    digits = format(abs(rounded), ",") if abs(rounded) >= 100 else plain(abs(rounded))
+    return ("+" if rounded > 0 else MINUS) + digits + "%"
+
+
+def of_margin(value: Decimal, margin: Decimal) -> str:
+    """' (+24.4%)': a USDT result as a share of the margin, for beside the USDT figure. '' without a margin."""
+    return f" ({share(value / margin * 100)})" if margin else ""
 
 
 def percent(value: Decimal) -> str:
@@ -332,6 +349,8 @@ def _stated(signal: Signal) -> list[str]:
 
 
 def _edited(edits: Edits, field: str) -> bool:
+    if field == "tp" and edits.tp_pct is not None:
+        return True
     return getattr(edits, {"amount": "amount", "leverage": "leverage", "entry": "entry",
                            "tp": "take_profit", "sl": "stop_loss"}[field]) is not None
 
@@ -347,6 +366,8 @@ def _planned(signal: Signal, result: Assessment, edits: Edits) -> list[str]:
             unit = "x" if field == "leverage" else ""
             who = "yours" if _edited(edits, field) else "post"
             return f"{value} <i>({who} {plain(Decimal(was[field].original))}{unit})</i> ✱"
+        if source is Source.EDITED and field == "tp" and edits.tp_pct is not None:
+            return f"<b>{value}</b> <i>(yours: {share(edits.tp_pct)})</i> ✎"   # the % the owner typed
         if source is Source.EDITED:
             return f"<b>{value}</b> <i>(yours)</i> ✎"
         if source is Source.DEFAULT and field in ("tp", "sl", "leverage"):
@@ -368,8 +389,8 @@ def _planned(signal: Signal, result: Assessment, edits: Edits) -> list[str]:
         ("Size", f"{mark('amount', usdt(plan.amount))} · {usdt(plan.notional)} position"),
     ])]
     lines += ["⚖️ <b>Risk</b>", *tree([
-        ("At SL", money(-plan.loss_at_sl)),
-        ("At TP", money(plan.gain_at_tp)),
+        ("At SL", money(-plan.loss_at_sl) + of_margin(-plan.loss_at_sl, plan.margin)),
+        ("At TP", money(plan.gain_at_tp) + of_margin(plan.gain_at_tp, plan.margin)),
         ("Liq", f"≈ {plain(plan.liquidation_price)}"),
     ])]
     legend = []
@@ -547,9 +568,17 @@ def _value(field: str, plan) -> str:
     return plain(plan.take_profit if field == "tp" else plan.stop_loss)
 
 
-def edit_prompt(field: str, record: SignalRecord, result: Assessment | None, edits: Edits) -> tuple[str, str]:
+def _tp_share(plan, take_profit: Decimal, basis: str) -> str:
+    """' (+600%)': what a take profit makes, as the % the TP edit takes (of the margin, or of the price)."""
+    distance = (take_profit - plan.entry_price) * side(plan.direction) / plan.entry_price
+    return f" ({share(distance_to_pct(distance, plan.leverage, basis))})"
+
+
+def edit_prompt(field: str, record: SignalRecord, result: Assessment | None, edits: Edits,
+                settings: Mapping | None = None) -> tuple[str, str]:
     """The question under the card after an edit button, and the label of its Keep button."""
     signal = record.signal
+    basis = settings["PCT_BASIS"] if settings else "margin"
     lines = [f"{_EDIT_TITLES[field]} · {pair_name(signal.pair)} {signal.direction.value}"]
     plan = result.plan if result is not None else None
     rows, keep = [], "↩️ Keep it as it is"
@@ -558,8 +587,14 @@ def edit_prompt(field: str, record: SignalRecord, result: Assessment | None, edi
         source = SOURCE_WORDS[plan.sources[field]]
         if record.source == "manual" and plan.sources[field] is Source.SIGNAL:
             source = "from your trade"
-        rows.append(("Now", f"{escape(current)} <i>({source})</i>"))
+        extra = _tp_share(plan, plan.take_profit, basis) if field == "tp" else ""
+        rows.append(("Now", f"{escape(current)}{extra} <i>({source})</i>"))
         keep = "↩️ Keep " + ("market" if current.startswith("market") else current)
+        if field == "tp" and signal.take_profits:
+            pick = settings["TP_PICK"] if settings else "first"
+            posted = signal.take_profits[0 if pick == "first" else -1]
+            whose = "Yours" if record.source == "manual" else "Post"
+            rows.append((whose, plain(posted) + _tp_share(plan, posted, basis)))
     if result is not None and result.price is not None:
         rows.append(("Price", plain(result.price)))
     if rows:
@@ -571,18 +606,23 @@ def edit_prompt(field: str, record: SignalRecord, result: Assessment | None, edi
     elif field == "entry":
         lines.append("Send a price for a limit order, or <code>market</code>")
     else:
-        basis = None
+        example = None
         if plan is not None:
-            basis = plan.take_profit if field == "tp" else plan.stop_loss
+            example = plan.take_profit if field == "tp" else plan.stop_loss
         elif result is not None:
-            basis = result.price
-        lines.append("Send the new price" + (f", for example {_two_digits(basis)}" if basis else ""))
+            example = result.price
+        if field == "tp":
+            share_of = "of the margin" if basis == "margin" else "of the price"
+            price = _two_digits(example) if example else "0.0023"
+            lines.append(f"Send a price ({price}) or a profit % {share_of} (600%)")
+        else:
+            lines.append("Send the new price" + (f", for example {_two_digits(example)}" if example else ""))
     if _edited(edits, field):
         lines.append("Send <code>reset</code> to undo your edit.")
     return "\n".join(lines), keep
 
 
-def edit_done(field: str, result: Assessment | None, *, reset: bool = False) -> str:
+def edit_done(field: str, result: Assessment | None, *, reset: bool = False, edits: Edits = Edits()) -> str:
     """The answer once a new value is taken: what it is now, and what it does to the trade."""
     name = FIELD_NAMES[field]
     if result is None or result.plan is None:
@@ -590,10 +630,12 @@ def edit_done(field: str, result: Assessment | None, *, reset: bool = False) -> 
     plan = result.plan
     source = plan.sources[field]
     how = "(your edit)" if source is Source.EDITED else f"({SOURCE_WORDS[source]})"
+    if field == "tp" and source is Source.EDITED and edits.tp_pct is not None:
+        how = f"(your edit: {share(edits.tp_pct)})"
     head = f"✅ <b>{name} {'back to' if reset else 'set to'} {escape(_value(field, plan))}</b> {how}"
     row = {
-        "tp": ("At TP", money(plan.gain_at_tp)),
-        "sl": ("At SL", money(-plan.loss_at_sl)),
+        "tp": ("At TP", money(plan.gain_at_tp) + of_margin(plan.gain_at_tp, plan.margin)),
+        "sl": ("At SL", money(-plan.loss_at_sl) + of_margin(-plan.loss_at_sl, plan.margin)),
         "amount": ("Size", f"{usdt(plan.notional)} position"),
         "leverage": ("Liq", f"≈ {plain(plan.liquidation_price)}"),
         "entry": ("Price", f"now {plain(result.price)}"),
@@ -1025,6 +1067,7 @@ class OpenTrade:
     direction: Direction
     books: tuple[str, ...]   # "your trade", "baseline book"
     why: str                 # "it names AKE", "it repeats the TP 0.5 and the SL 0.092"
+    trade_id: int | None = None   # the owner's own trade among them, if there is one
 
 
 def update_text(text: str, *, channel: str, posted_at: datetime, timezone_name: str,
@@ -1040,6 +1083,54 @@ def update_text(text: str, *, channel: str, posted_at: datetime, timezone_name: 
         lines.append(f"• {trade.pair} {trade.direction.value} ({', '.join(trade.books)}): {escape(trade.why)}")
     lines.append("<i>Information only. Nothing was changed.</i>")
     return "\n".join(lines)
+
+
+def update_results(trades: Sequence[Trade], prices: Mapping[str, Decimal], fee_rate: Decimal) -> list[str]:
+    """Under an update post: where each of the owner's own trades it is about stands now."""
+    lines = []
+    for trade in trades:
+        name = f"Your {escape(trade.pair.removesuffix('USDT'))} trade"
+        if trade.mode == "live":
+            name += " (<code>LIVE</code>)"
+        price = prices.get(trade.pair)
+        if trade.status is TradeStatus.OPEN and price is None:
+            lines.append(f"📈 <b>{name}</b>: no price right now. Tap 🔄 to try again.")
+        elif trade.status is TradeStatus.OPEN:
+            result = so_far(trade, price, fee_rate)
+            lines.append(f"📈 <b>{name}</b>: now {share(result / trade.margin * 100)} · {money(result)}")
+        elif trade.status is TradeStatus.PENDING:
+            limit = plain(trade.limit_price) if trade.limit_price is not None else "market"
+            lines.append(f"🕓 <b>{name}</b>: the order waits to fill at {limit}.")
+        elif trade.status is TradeStatus.CLOSED:
+            lines.append(f"🏁 <b>{name}</b> has ended: {money(trade.pnl)}{of_margin(trade.pnl, trade.margin)}.")
+        else:
+            lines.append(f"⚪ <b>{name}</b>: the order was cancelled. Nothing was traded.")
+    return lines
+
+
+def with_results(text: str, results: Sequence[str]) -> str:
+    """An update message with the owner's results put in above its last line ("Information only")."""
+    if not results:
+        return text
+    head, _, last = text.rpartition("\n")
+    return "\n".join([head, *results, last])
+
+
+def update_buttons(trades: Sequence[Trade]) -> list[list[Button]]:
+    """🔄 Refresh and ✋ Close now under an update post. Close now asks first, as it does on the card."""
+    active = [trade for trade in trades if trade.is_active]
+    if not active:
+        return []
+
+    def close(trade: Trade, many: bool) -> Button:
+        coin = trade.pair.removesuffix("USDT")
+        if trade.status is TradeStatus.PENDING:
+            return Button(f"✋ Cancel {coin}" if many else "✋ Cancel order", f"close:{trade.id}")
+        return Button(f"✋ Close {coin}" if many else "✋ Close now", f"close:{trade.id}")
+
+    if len(active) == 1:
+        return [[Button("🔄 Refresh", "upd"), close(active[0], False)]]
+    return [[Button("🔄 Refresh", "upd")]] + [[close(trade, True)] for trade in active]
 
 
 def edited_after_trade_text(text: str, pair: str, direction: Direction) -> str:

@@ -232,7 +232,7 @@ async def test_a_manual_trade_gets_a_picture_card_with_its_plan_and_risk(tmp_pat
         assert lines[4] == "<code>├ Entry  </code>market ≈ 2000"
         assert env.phone.rows() == {
             "Entry": "market ≈ 2000", "TP": "2100", "SL": "1900", "Lev": "5x", "Size": "5 USDT · 24 USDT position",
-            "At SL": "−1.23 USDT", "At TP": "+1.17 USDT", "Liq": "≈ 1604.81",
+            "At SL": "−1.23 USDT (−25.58%)", "At TP": "+1.17 USDT (+24.38%)", "Liq": "≈ 1604.81",
         }
         assert "⚖️ <b>Risk</b>" in lines
         assert lines[-2:] == ["<i>now 2000, unchanged since the post</i>", WAITING.format("13:30")]
@@ -487,7 +487,7 @@ async def test_keep_on_the_question_changes_nothing(tmp_path, bitunix):
         await env.phone.send(ETH)
         await env.phone.tap("TP")
         prompt = env.telegram.sent[-1]
-        assert env.telegram.last.splitlines()[-1] == "Send the new price, for example 2100"
+        assert env.telegram.last.splitlines()[-1] == "Send a price (2100) or a profit % of the margin (600%)"
         await env.phone.tap("Keep 2100", prompt)
         assert prompt not in env.telegram.messages                    # the question went away
         assert env.telegram.alerts[-1] == "Nothing was changed."
@@ -536,9 +536,13 @@ async def test_a_value_that_is_not_a_number_is_asked_for_again(tmp_path, bitunix
         await env.phone.send(ETH)
         await env.phone.tap("TP")
         await env.phone.send("soon")
-        assert env.telegram.last == "That is not a number above zero. Send it again, or /cancel."
+        assert env.telegram.last == ("That is not a price above zero, or a profit % like 600%. "
+                                     "Send it again, or /cancel.")
         await env.phone.send("-5")
-        assert env.telegram.last == "That is not a number above zero. Send it again, or /cancel."
+        assert env.telegram.last == ("That is not a price above zero, or a profit % like 600%. "
+                                     "Send it again, or /cancel.")
+        await env.phone.send("-5%")
+        assert env.telegram.last == "That is not a profit % above zero, like 600%. Send it again, or /cancel."
         await env.phone.send("2150")              # the question was still open
         assert env.phone.row("TP") == "<b>2150</b> <i>(yours)</i> ✎"
 
@@ -570,7 +574,7 @@ async def test_reset_takes_the_owners_edit_away_again(tmp_path, bitunix):
         await env.phone.send("reset")
         assert env.phone.row("SL") == "1900"
         assert env.telegram.last.splitlines()[:2] == ["✅ <b>SL back to 1900</b> (from the post)",
-                                                      "<code>└ At SL  </code>−1.23 USDT"]
+                                                      "<code>└ At SL  </code>−1.23 USDT (−25.58%)"]
         assert (await env.store.get_card(1)).edits == Edits()
 
 
@@ -607,6 +611,8 @@ async def test_an_answer_for_a_card_that_has_closed_changes_nothing(tmp_path, bi
     ("entry", "CMP", Edits(entry=EntryKind.MARKET)),
     ("entry", "0.0026", Edits(entry=D("0.0026"))),
     ("tp", "$0.4", Edits(take_profit=D("0.4"))),
+    ("tp", "600%", Edits(tp_pct=D("600"))),
+    ("tp", " +250.5 % ", Edits(tp_pct=D("250.5"))),
     ("sl", "0.002", Edits(stop_loss=D("0.002"))),
 ])
 def test_what_the_owner_may_type_for_an_edit(field, text, expected):
@@ -617,6 +623,7 @@ def test_what_the_owner_may_type_for_an_edit(field, text, expected):
     ("amount", "0"), ("amount", "ten"), ("amount", "nan"), ("amount", "inf"), ("amount", ""),
     ("leverage", "2.5"), ("leverage", "0"), ("leverage", "-3"), ("leverage", "five"),
     ("tp", "market"), ("sl", "-1"), ("entry", "soon"),
+    ("tp", "0%"), ("tp", "-50%"), ("tp", "lots%"), ("sl", "20%"), ("amount", "50%"),   # only the TP takes a %
 ])
 def test_what_the_owner_may_not_type_for_an_edit(field, text):
     with pytest.raises(ValueError):
@@ -627,6 +634,49 @@ def test_reset_clears_one_edit_and_leaves_the_others():
     edits = Edits(amount=D("10"), stop_loss=D("1950"))
     assert apply_edit(edits, "sl", "RESET") == Edits(amount=D("10"))
     assert apply_edit(edits, "tp", "reset") == edits               # nothing to clear is not an error
+
+
+def test_a_tp_price_and_a_tp_percent_replace_each_other():
+    assert apply_edit(Edits(tp_pct=D("600")), "tp", "2.5") == Edits(take_profit=D("2.5"))
+    assert apply_edit(Edits(take_profit=D("2.5")), "tp", "300%") == Edits(tp_pct=D("300"))
+    assert apply_edit(Edits(tp_pct=D("600"), leverage=10), "tp", "reset") == Edits(leverage=10)
+
+
+async def test_a_tp_percent_stays_that_percent_when_the_leverage_changes(tmp_path, bitunix):
+    async with chat(tmp_path, bitunix, MAX_LEVERAGE=0) as env:
+        await env.phone.send(ETH)                     # ETH at 2000, TP 2100, SL 1900, 5x
+        await env.phone.tap("TP")
+        rows = last_rows(env)
+        assert rows["Now"] == "2100 (+25%) <i>(from your trade)</i>"   # 5% up at 5x is 25% of the margin
+        assert rows["Yours"] == "2100 (+25%)"                         # the TP the trade was typed with
+        assert env.telegram.last.splitlines()[-1] == "Send a price (2100) or a profit % of the margin (600%)"
+        await env.phone.send("600%")
+        assert env.phone.row("TP") == "<b>4400</b> <i>(yours: +600%)</i> ✎"      # a 120% move at 5x
+        assert env.telegram.last.splitlines()[:2] == [
+            "✅ <b>TP set to 4400</b> (your edit: +600%)",
+            "<code>└ At TP  </code>+28.75 USDT (+599%)",             # after both fees
+        ]
+        await env.phone.tap("Leverage")
+        await env.phone.send("40")                    # above the old cap of 5x: with MAX_LEVERAGE 0 it stays
+        assert env.phone.row("Lev") == "<b>40x</b> <i>(yours)</i> ✎"
+        assert env.phone.row("TP") == "<b>2300</b> <i>(yours: +600%)</i> ✎"      # still 600%: a 15% move at 40x
+        assert (await env.store.get_card(1)).edits == Edits(leverage=40, tp_pct=D("600"))
+        await env.phone.tap("TP")
+        await env.phone.send("reset")                 # back to the post's TP
+        assert env.phone.row("TP") == "2100"
+        assert (await env.store.get_card(1)).edits == Edits(leverage=40)
+
+
+async def test_max_leverage_0_takes_the_post_leverage_and_says_where_its_sl_fits(tmp_path, bitunix):
+    async with chat(tmp_path, bitunix) as env:
+        await env.phone.send("/set MAX_LEVERAGE 0")
+        assert env.telegram.last == "<code>MAX_LEVERAGE</code> is now 0."   # and no setting warnings
+        await env.phone.send("/trade ETH long entry cmp tp 2100 sl 1980 lev 40")
+        assert env.phone.row("Lev") == "40x" and env.phone.row("SL") == "1980"   # used as posted
+        # An SL 5% away does not fit at 40x: the default replaces it, and the card says where it would fit.
+        await env.phone.send("/trade ETH long entry cmp tp 2100 sl 1900 lev 40")
+        assert env.phone.row("SL") == "1990 <i>(post 1900)</i> ✱"
+        assert "ℹ️ Your trade's SL fits at up to 17x." in env.phone.lines()
 
 
 # --------------------------------------------------------------------------

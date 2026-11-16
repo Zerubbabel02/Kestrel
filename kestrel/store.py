@@ -375,6 +375,8 @@ def _edits_text(edits: Edits) -> str:
         values["take_profit"] = _price_text(edits.take_profit)
     if edits.stop_loss is not None:
         values["stop_loss"] = _price_text(edits.stop_loss)
+    if edits.tp_pct is not None:
+        values["tp_pct"] = _price_text(edits.tp_pct)
     return json.dumps(values)
 
 
@@ -387,6 +389,7 @@ def _edits(text: str) -> Edits:
         entry=EntryKind.MARKET if entry == "market" else _price(entry),
         take_profit=_price(values.get("take_profit")),
         stop_loss=_price(values.get("stop_loss")),
+        tp_pct=_price(values.get("tp_pct")),
     )
 
 

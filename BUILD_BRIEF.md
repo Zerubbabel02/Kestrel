@@ -100,6 +100,8 @@ Ake 🔥🥷🔥
 ```
 This is an update about an existing call. If it mentions a pair with an open position, forward it to the owner as an info message. Do not act on it.
 
+When one of the trades it is about is the owner's own, the forwarded message also shows that trade's result so far, as a % of the margin and in USDT ("Your JCT trade: now +X% · +Y USDT"), with the buttons [🔄 Refresh] (works the result out again at the live price) and [✋ Close now] (the same Close now, with the same confirmation, as on the trade's card). (Added by the owner, 16 Nov 2026.)
+
 An update may also name no pair at all and repeat the exact TP or SL of an open trade, as `tests/samples/real/update_check_profit.txt` (`Tp 0.5`, `Sl 0.09200`) and `update_20000_hit.txt` (`Tp 0.6`) do. Forward such a post as an info message too, matched to that trade. Do not act on it. (Added by the owner for Milestone 4.)
 
 ```
@@ -127,7 +129,7 @@ Contents:
 - The original post text (truncate long posts).
 - Pair and direction.
 - Entry, TP, SL, Leverage, Amount. Next to each value show where it came from: `signal`, `default` or `edited`.
-- Calculated lines: position size, estimated liquidation price, loss at SL in USDT, gain at TP in USDT, and how far the price has moved since the post.
+- Calculated lines: position size, estimated liquidation price, loss at SL in USDT, gain at TP in USDT, and how far the price has moved since the post. Next to the loss and the gain, the same figure as a % of the margin: "At TP +3,431 USDT (+171,566%)", "At SL −0.40 USDT (−20%)". The replies to an edit show it too. (Added by the owner, 16 Nov 2026.)
 - Any warnings from section 6.
 
 Buttons (inline keyboard):
@@ -139,6 +141,7 @@ Buttons (inline keyboard):
 ```
 
 - Tapping an edit button makes the bot ask for the new value. The owner replies with a number (or `market` for Entry). The bot validates it and re-renders the same card in place.
+- The TP also takes a profit % of the margin (of the price when `PCT_BASIS=price`): `600%`. It is kept as that %, so it stays 600% when the owner changes the leverage or the amount afterwards, and the card shows the price it comes to as the owner's edit. The question says "Send a price (0.0023) or a profit % of the margin (600%)" and shows the post's TP with its %. `reset` goes back to the post's TP. (Added by the owner, 16 Nov 2026.)
 - Approve runs the guards again at that moment, then executes. Reject closes the card.
 - Daytime cards that get no response expire after `CARD_TTL_MIN` and never execute.
 - Only the Telegram user whose ID equals `OWNER_ID` can use the bot. Ignore everyone else silently.
@@ -179,6 +182,7 @@ The owner sets percentages that apply whenever a signal has no usable SL or TP.
   - the signal has no SL, or
   - the signal's SL is on the wrong side of the entry, or
   - the signal's SL is at or beyond the estimated liquidation price for the leverage used. (The sample signal has this problem: SL is 24% below entry at 5x, where liquidation is near 20%.)
+  - When the signal's SL is replaced for this reason (or because it sits inside the safety buffer), the card adds one line: "The post's SL fits at up to Nx.", the highest leverage at which it would stay clear of liquidation and the buffer. (Added by the owner, 16 Nov 2026.)
 - The default TP is used when:
   - the signal has no TP, or
   - the signal's TP is further away than `MAX_TP_PCT` (same basis). Setting `MAX_TP_PCT=0` turns this rule off. (The sample TP of 0.4 is about 150 times the entry price.)
@@ -191,7 +195,7 @@ Applied when the plan is built and again at execution time.
 
 | Guard | Behaviour |
 |---|---|
-| `MAX_LEVERAGE` | A higher signal leverage is reduced to the cap and flagged. Use the leverage written in the signal text. |
+| `MAX_LEVERAGE` | A higher signal leverage is reduced to the cap and flagged. Use the leverage written in the signal text. `0` means no cap of the owner's: the post's leverage, and one the owner types, are used up to Bitunix's maximum for the pair. The settings check then only checks `DEFAULT_LEVERAGE`, since the highest leverage depends on the pair; each plan still pulls a too-wide default SL in. (0 added by the owner, 16 Nov 2026.) |
 | `SLIPPAGE_LIMIT_PCT` | Reference price = price at post time for market entries, or the stated entry price. If the price has already run further than the limit in the trade's direction: auto mode skips; manual Approve shows a warning and needs a second tap. If the price is already past the SL, refuse. |
 | One position per pair | If a position on that pair is already open, do not open another. Flag it. |
 | `MAX_OPEN_POSITIONS` | Refuse new trades above this count. |
@@ -322,7 +326,7 @@ Runtime settings (stored in SQLite, changed with `/set`). **All numbers below ar
 MODE=paper
 DEFAULT_AMOUNT_USDT=5
 NIGHT_AMOUNT_USDT=5
-MAX_LEVERAGE=5
+MAX_LEVERAGE=5          # 0: no cap of the owner's, only the pair's maximum on Bitunix
 DEFAULT_SL_PCT=20
 DEFAULT_TP_PCT=40
 MAX_TP_PCT=300

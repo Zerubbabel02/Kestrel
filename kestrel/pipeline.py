@@ -97,6 +97,7 @@ def _group(trades: list[Trade], why: dict[int, str]) -> list[OpenTrade]:
             pair=members[0].pair, direction=members[0].direction,
             books=tuple("your trade" if book is Book.OWNER else "baseline book" for book in books),
             why=why[members[0].id],
+            trade_id=next((trade.id for trade in members if trade.book is Book.OWNER), None),
         ))
     return found
 
@@ -163,9 +164,13 @@ class Pipeline:
 
         about = await self._open_trades_about(post.text)
         if about:
-            await self._tell(update_text(
-                post.text, channel=self._control.channel_name, posted_at=post.posted_at,
-                timezone_name=self._store.settings["TIMEZONE"], about=about))
+            text = update_text(post.text, channel=self._control.channel_name, posted_at=post.posted_at,
+                               timezone_name=self._store.settings["TIMEZONE"], about=about)
+            try:
+                # The owner's own trades get their result so far, with 🔄 Refresh and ✋ Close now.
+                await self._control.forward_update(text, [trade.trade_id for trade in about if trade.trade_id])
+            except AiogramError as error:
+                log.warning("Could not message the owner: %s", error)
             await self._store.log_event("update_forwarded", "Update post passed on to the owner",
                                         data={"message_id": post.message_id,
                                               "about": [trade.pair for trade in about]})

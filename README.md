@@ -234,8 +234,8 @@ PAPER · from WILSON SPACE · 13:43
 ├ Lev    5x (post 6x) ✱
 └ Size   5 USDT · 25 USDT position
 ⚖️ Risk
-├ At SL  −1.02 USDT
-├ At TP  +1.97 USDT
+├ At SL  −1.02 USDT (−20.4%)
+├ At TP  +1.97 USDT (+39.4%)
 └ Liq    ≈ 0.001707
 ✱ changed by your limits · now 0.002091, up 1.95% since the post
 ⏳ Edit anything below, then Approve. Open until 14:13.
@@ -248,6 +248,8 @@ PAPER · from WILSON SPACE · 13:43
 - The first line names the trade. 🟢 is a long, 🔴 a short.
 - The second line holds the badges: `PAPER` or `LIVE`, then `MANUAL`, `LATE`, `DIRECTION INFERRED` or `PAIR INFERRED` when they apply. A post is `LATE` when it was more than 60 seconds old when the bot first saw it. Then where the signal came from (the channel's name is a link to the post) and when it was posted. A late one also says how old the post was when it was found.
 - A value your limits changed shows what the post said and a ✱. **❔ Why ✱** then explains each change in a pop-up. A value you typed shows in bold with ✎. A value the post did not give at all says `(default)`.
+- The Risk lines give the loss at the SL and the gain at the TP in USDT and as a % of the margin, after both fees.
+- When the post's SL was replaced because it sits beyond liquidation (or inside the safety buffer) at this leverage, a line says up to which leverage it would fit: `ℹ️ The post's SL fits at up to 3x.`
 - Under the numbers the card lists what stands in the way of the trade, one line each: **⛔ Cannot be placed**, **⚠️ Needs a second tap**, and ℹ️ notes.
 - A pair that Bitunix does not list still gets a card. It says "not tradable on Bitunix" and has only the Reject button.
 - The picture never names the channel: pictures get shared.
@@ -263,6 +265,7 @@ A caption may be 1024 characters at most, so the post is shortened to about 300 
 Tap **Amount**, **Leverage**, **Entry**, **TP** or **SL**. The bot asks under the card, showing the value it has now and the price, and takes your next message as the answer. It then says what the new value does (`✅ TP set to 0.0023 (your edit)` and the gain at the TP), and the same card is redrawn in place.
 
 - For Entry, a number makes a limit order at that price, and `market` goes back to a market order.
+- For TP, a price, or a profit % of the margin: `600%` (of the price when `PCT_BASIS=price`). The % is kept, so the TP stays at 600% when you change the leverage or the amount afterwards; the card shows the price it comes to, as your edit. The question shows the TP now and the post's TP, each with its %.
 - `reset` takes your own edit away again, so the card returns to the signal's value or the default.
 - **↩️ Keep** under the question, or `/cancel`, drops the question and changes nothing.
 - A stop loss or take profit that cannot be used (on the wrong side of the entry, or too close to liquidation) is not saved. The bot says why.
@@ -346,7 +349,7 @@ The bot's own profile photo is set by you, once: in `@BotFather` send `/setuserp
 The listener hands every new post to the pipeline ([kestrel/pipeline.py](kestrel/pipeline.py)), which decides what it is:
 
 - **A signal** (it has a pair and a direction): you get a card, and the baseline book trades it (see "The signal ledger" below). Nothing of yours is traded until you tap Approve.
-- **An update about an open trade:** it is passed on to you as information, marked `ℹ️ Update`, and nothing is acted on. A post counts as an update when it names the pair of an open trade (`Ake 🔥 Tp 0.6`). A post that names no pair at all counts when it repeats the exact TP or SL of an open trade (`Check out your profit / Tp 0.5 / Sl 0.09200`). The values compared are the ones the signal wrote, and also the TP and SL the trade really has, since a default may have replaced the signal's own. When several trades match, the ones matching the most values win, and if that still leaves more than one, the message lists them all.
+- **An update about an open trade:** it is passed on to you as information, marked `ℹ️ Update`, and nothing is acted on. A post counts as an update when it names the pair of an open trade (`Ake 🔥 Tp 0.6`). A post that names no pair at all counts when it repeats the exact TP or SL of an open trade (`Check out your profit / Tp 0.5 / Sl 0.09200`). The values compared are the ones the signal wrote, and also the TP and SL the trade really has, since a default may have replaced the signal's own. When several trades match, the ones matching the most values win, and if that still leaves more than one, the message lists them all. When one of them is your own trade, the message adds where it stands now (`📈 Your JCT trade: now +12.5% · +0.63 USDT`), with **🔄 Refresh** to work it out again and **✋ Close now**, which asks first, as on the card.
 - **Anything else** (adverts, chat, a picture without text): ignored.
 
 Each post is handled once, in the order of the channel, and the bot remembers the last one it handled. When it starts, and every time the connection comes back, it first fetches the posts it missed. On the very first run there is nothing to catch up on: it starts from the newest post and leaves the channel's history alone.
@@ -535,7 +538,7 @@ The parser also notes when the direction came from the word `sell`. Such a post 
 The risk engine works the trade out in this order. Each rule is from section 6 of the brief.
 
 1. **Amount.** `DEFAULT_AMOUNT_USDT`, or `NIGHT_AMOUNT_USDT` for a night auto-execution. A channel post can never set the amount. A manual trade may (`amt 10`).
-2. **Leverage.** The signal's leverage, cut down to `MAX_LEVERAGE` and to the pair's own maximum on Bitunix. `DEFAULT_LEVERAGE` when the signal states none.
+2. **Leverage.** The signal's leverage, cut down to `MAX_LEVERAGE` and to the pair's own maximum on Bitunix. `DEFAULT_LEVERAGE` when the signal states none. With `MAX_LEVERAGE` 0 there is no cap of your own: the post's leverage, or one you type, is used up to the pair's maximum.
 3. **Entry.** Market, or a limit order when a price is stated. A range becomes a limit order at its midpoint.
 4. **Stop loss.** The signal's SL, unless it is missing, on the wrong side of the entry, or too close to the estimated liquidation price. Then the SL is set from `DEFAULT_SL_PCT`.
 5. **Take profit.** The signal's TP, unless it is missing, on the wrong side, or further away than `MAX_TP_PCT`. Then the TP is set from `DEFAULT_TP_PCT`.

@@ -7,12 +7,15 @@ numbers. Only the last section (`assess`, `load_account`) fetches anything.
 How a plan is built, in order:
 
 1. Amount    the owner's edit, else the night amount, else the default.
-2. Leverage  the signal's, cut down to MAX_LEVERAGE and to the pair's own maximum.
+2. Leverage  the signal's, cut down to MAX_LEVERAGE (unless it is 0) and to
+             the pair's own maximum.
 3. Entry     market, or a limit order at a stated price.
 4. Stop loss the signal's, unless it is missing, on the wrong side of the
-             entry, or too close to the liquidation price. Then DEFAULT_SL_PCT.
-5. Take profit  the signal's, unless it is missing, on the wrong side, or
-             further away than MAX_TP_PCT. Then DEFAULT_TP_PCT.
+             entry, or too close to the liquidation price. Then DEFAULT_SL_PCT,
+             with a note of the highest leverage the signal's own SL fits at.
+5. Take profit  the owner's (a price, or a profit % of the margin), else the
+             signal's, unless it is missing, on the wrong side, or further
+             away than MAX_TP_PCT (0: no limit). Then DEFAULT_TP_PCT.
 6. Quantity  amount x leverage / price, rounded down to the pair's step.
 
 Whatever happens, the stop loss of a plan sits before the estimated
@@ -130,6 +133,23 @@ def tier_for(tiers: Sequence[Tier], notional: Decimal) -> Tier:
     return tiers[-1]
 
 
+def highest_leverage_for_stop(distance: Decimal, direction: Direction, amount: Decimal, tiers: Sequence[Tier],
+                              buffer_pct: Decimal, lowest: int, below: int) -> int | None:
+    """The highest leverage under `below` at which a stop loss `distance` from the entry (a fraction of
+    the entry) stays clear of liquidation, LIQ_BUFFER_PCT included. None when no leverage from `lowest` does.
+
+    The same test `build_plan` makes, with each leverage's own position tier.
+    """
+    for leverage in range(below - 1, lowest - 1, -1):
+        tier = tier_for(tiers, amount * leverage)
+        if leverage > tier.leverage:
+            continue
+        liq_distance = (1 - liquidation_price(Decimal(1), leverage, tier.mmr, direction)) * side(direction)
+        if liq_distance > 0 and distance <= liq_distance * (1 - buffer_pct / HUNDRED):
+            return leverage
+    return None
+
+
 def liquidation_price(entry: Decimal, leverage: int, mmr: Decimal, direction: Direction) -> Decimal:
     """Estimated liquidation price of an isolated-margin position.
 
@@ -209,17 +229,17 @@ def build_plan(
     else:
         amount, sources["amount"] = settings["DEFAULT_AMOUNT_USDT"], Source.DEFAULT
 
-    # 2. Leverage: never above MAX_LEVERAGE, never above what Bitunix allows on the pair.
+    # 2. Leverage: never above MAX_LEVERAGE (0: no cap of the owner's), never above what Bitunix allows on the pair.
     if edits.leverage is not None:
         asked, sources["leverage"] = edits.leverage, Source.EDITED
     elif signal.leverage is not None:
         asked, sources["leverage"] = signal.leverage, Source.SIGNAL
     else:
         asked, sources["leverage"] = settings["DEFAULT_LEVERAGE"], Source.DEFAULT
-    cap, why = min(
-        (settings["MAX_LEVERAGE"], f"MAX_LEVERAGE is {settings['MAX_LEVERAGE']}"),
-        (rules.max_leverage, f"Bitunix allows at most {rules.max_leverage}x on {symbol}"),
-    )
+    caps = [(rules.max_leverage, f"Bitunix allows at most {rules.max_leverage}x on {symbol}")]
+    if settings["MAX_LEVERAGE"] > 0:
+        caps.append((settings["MAX_LEVERAGE"], f"MAX_LEVERAGE is {settings['MAX_LEVERAGE']}"))
+    cap, why = min(caps)
     leverage = max(min(asked, cap), rules.min_leverage)
     if leverage < asked:
         changes.append(Change("leverage", asked, leverage, why))
@@ -280,6 +300,13 @@ def build_plan(
             problem = (f"it is inside the {plain(settings['LIQ_BUFFER_PCT'])}% safety buffer "
                        f"before the estimated liquidation price ({liquidation_text})")
             code = "buffer"
+        if source is Source.SIGNAL and code in ("liquidation", "buffer"):
+            # Too close to liquidation at this leverage only: say up to which leverage it would fit.
+            fits = highest_leverage_for_stop(distance, signal.direction, amount, tiers, settings["LIQ_BUFFER_PCT"],
+                                             rules.min_leverage, leverage)
+            if fits is not None:
+                whose = "Your trade's" if manual else "The post's"
+                note("sl_fits", f"{whose} SL fits at up to {fits}x.")
     if given is None or problem:
         distance = pct_to_distance(settings["DEFAULT_SL_PCT"], leverage, basis)
         if distance > safe_distance > 0:
@@ -295,7 +322,12 @@ def build_plan(
         stop_loss, sources["sl"] = _toward(given, entry, rules.price_step), source
 
     # 6. Take profit.
-    if edits.take_profit is not None:
+    below_zero = False
+    if edits.tp_pct is not None:
+        # A profit % the owner typed, worked out at this entry and leverage: it stays that % whatever else changes.
+        given, source = entry * (1 + sign * pct_to_distance(edits.tp_pct, leverage, basis)), Source.EDITED
+        below_zero = given < rules.price_step          # a short cannot aim at zero or below
+    elif edits.take_profit is not None:
         given, source = edits.take_profit, Source.EDITED
     elif signal.take_profits:
         given = signal.take_profits[0 if settings["TP_PICK"] == "first" else -1]
@@ -306,7 +338,10 @@ def build_plan(
     if given is not None:
         distance = (given - entry) * sign / entry
         max_tp = settings["MAX_TP_PCT"]
-        if distance <= 0 and source is Source.SIGNAL and (given - posted_entry) * sign > 0:
+        if below_zero:
+            problem, code = (f"a short cannot make {plain(edits.tp_pct)}% at {leverage}x: the price would have "
+                             "to fall to zero or below"), "below_zero"
+        elif distance <= 0 and source is Source.SIGNAL and (given - posted_entry) * sign > 0:
             # The target was ahead of the price when the post went out, and has been reached since.
             problem, code = "the price has already reached it", "reached"
             findings.append(Finding(
@@ -388,15 +423,18 @@ def check_settings(settings: Mapping[str, Any], mmr: Decimal = TYPICAL_MMR) -> l
     front, using a typical small-coin rate.
     """
     problems = []
-    max_leverage = settings["MAX_LEVERAGE"]
+    max_leverage = settings["MAX_LEVERAGE"]   # 0: no cap of the owner's; each pair's own maximum decides
     default_leverage = settings["DEFAULT_LEVERAGE"]
-    if default_leverage > max_leverage:
+    if max_leverage and default_leverage > max_leverage:
         problems.append(f"DEFAULT_LEVERAGE ({default_leverage}) is above MAX_LEVERAGE ({max_leverage}) "
                         "and will be cut to it.")
 
     buffer = settings["LIQ_BUFFER_PCT"]
     wanted_pct = settings["DEFAULT_SL_PCT"]
-    for leverage in sorted({min(default_leverage, max_leverage), max_leverage}):
+    # Without a cap of the owner's, the highest leverage depends on the pair, so only the default leverage
+    # can be checked here. build_plan still pulls a too-wide default SL in, trade by trade.
+    levels = {min(default_leverage, max_leverage), max_leverage} if max_leverage else {default_leverage}
+    for leverage in sorted(levels):
         wanted = pct_to_distance(wanted_pct, leverage, settings["PCT_BASIS"])
         # A short is liquidated a little sooner than a long, so measure with the short.
         liq_distance = liquidation_price(Decimal(1), leverage, mmr, Direction.SHORT) - 1
@@ -515,13 +553,16 @@ def check_edits(plan: TradePlan, edits: Edits) -> list[Finding]:
     price inside it.
     """
     found = []
-    typed = (("sl", "stop loss", "SL", edits.stop_loss), ("tp", "take profit", "TP", edits.take_profit))
+    tp_typed = f"{plain(edits.tp_pct)}%" if edits.tp_pct is not None else (
+        plain(edits.take_profit) if edits.take_profit is not None else None)
+    typed = (("sl", "stop loss", "SL", plain(edits.stop_loss) if edits.stop_loss is not None else None),
+             ("tp", "take profit", "TP", tp_typed))
     for field, name, button, value in typed:
         if value is not None and plan.sources[field] is not Source.EDITED:
             reason = next((change.reason for change in plan.changes if change.field == field), "it does not fit")
             found.append(Finding(
                 f"{field}_edit_unused", Severity.REFUSE,
-                f"Your {name} ({plain(value)}) cannot be used: {reason}. Tap {button} to send another."))
+                f"Your {name} ({value}) cannot be used: {reason}. Tap {button} to send another."))
     return found
 
 

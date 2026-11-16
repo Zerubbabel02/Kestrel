@@ -15,6 +15,7 @@ from aiogram.exceptions import TelegramNetworkError
 from aiogram.methods import SendMessage
 
 from kestrel import pipeline as pipeline_module
+from kestrel.cards import money, share, so_far
 from kestrel.ledger import Ledger
 from kestrel.models import BASELINE_OPENED, Book, CardStatus, TradeStatus
 from kestrel.pipeline import (
@@ -290,6 +291,43 @@ async def test_an_update_naming_the_pair_of_an_open_trade_is_passed_on(tmp_path,
             "<i>Information only. Nothing was changed.</i>",
         ]
         assert await env.store.count_signals() == 1 and len(env.phone.cards) == 1
+
+
+async def test_an_update_about_my_own_trade_shows_its_result_with_refresh_and_close_now(tmp_path, bitunix):
+    async with channel(tmp_path, bitunix) as env:
+        await started(env)
+        bitunix.prices["AKEUSDT"] = "0.00263"
+        await env.pipeline.new_post(post(real("signal_ake.txt"), 101))
+        await env.phone.tap("Approve")                     # my own trade, beside the baseline book's
+        [mine] = await env.store.active_trades(book=Book.OWNER)
+
+        def result_line(price: str) -> str:
+            result = so_far(mine, D(price), D("0.0006"))
+            return f"📈 <b>Your AKE trade</b>: now {share(result / mine.margin * 100)} · {money(result)}"
+
+        bitunix.prices["AKEUSDT"] = "0.00273"
+        update = (SAMPLES / "update_ake.txt").read_text(encoding="utf-8")
+        assert await env.pipeline.new_post(post(update, 102, posted_at=START + timedelta(hours=1))) == UPDATE
+        message = env.telegram.sent[-1]
+        lines = env.telegram.last.splitlines()
+        assert "• AKEUSDT LONG (your trade, baseline book): it names AKE" in lines
+        assert lines[-2:] == [result_line("0.00273"), "<i>Information only. Nothing was changed.</i>"]
+        assert lines[-2].startswith("📈 <b>Your AKE trade</b>: now +")
+        assert env.telegram.labels(message) == [["🔄 Refresh", "✋ Close now"]]
+
+        bitunix.prices["AKEUSDT"] = "0.00253"
+        await env.phone.tap("Refresh", message)            # the same message, at the price now
+        assert env.telegram.messages[message]["text"].splitlines()[-2] == result_line("0.00253")
+        assert env.telegram.alerts[-1] == "Updated."
+
+        await env.phone.tap("Close now", message)          # it asks first, as on the card
+        assert env.telegram.last.startswith("✋ <b>Close AKE/USDT LONG now?</b>")
+        await env.phone.tap("Yes, close it", env.telegram.sent[-1])
+        assert await env.store.active_trades(book=Book.OWNER) == []
+        await env.phone.tap("Refresh", message)
+        assert env.telegram.messages[message]["text"].splitlines()[-2].startswith(
+            "🏁 <b>Your AKE trade</b> has ended: −")
+        assert env.telegram.labels(message) == []          # nothing left to close
 
 
 async def test_an_update_about_a_pair_with_nothing_open_is_ignored(tmp_path, bitunix):
